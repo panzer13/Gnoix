@@ -19,9 +19,10 @@ extension GnoixMultitaskOverlayController {
         let eligible: [GnoixFloatingWindowCardView] = manager.sessions.compactMap { session in
             // 正在初始化/恢复的会话跳过：卡片在 didInitialize 之前就存在，
             // 此时更新 FBScene 设置或写协同暂停会打断场景握手，导致 Interruption/白屏。
+            // 启动初期允许切换器立即打开，避免刚打开应用时滑动无响应；
+            // 快照请求与暂停信号仍保留 !session.isLoading 守卫，不打断场景握手。
             // 后台已退出但需要保留卡片的会话也要出现在切换器中，点击后重新拉起。
             guard session.isRunning || session.isTerminatedInBackground,
-                  !session.isLoading, !session.isInPiP,
                   let card = cardViews[session.id], card.superview != nil else { return nil }
             return card
         }
@@ -52,7 +53,7 @@ extension GnoixMultitaskOverlayController {
         let focusedSessionID = manager.focusedSessionID
         for (index, card) in eligible.enumerated() {
             let sessionID = card.session.id
-            guard card.session.isRunning, !card.session.isTerminatedInBackground else { continue }
+            guard card.session.isRunning, !card.session.isTerminatedInBackground, !card.session.isLoading else { continue }
             let isFocused = (sessionID == focusedSessionID)
             let hasSnapshot = snapshots[index] != nil
             guard isFocused || !hasSnapshot else { continue }
@@ -125,7 +126,7 @@ extension GnoixMultitaskOverlayController {
             let manager = GnoixMultitaskManager.shared
             // 运行中的应用到前台，绝不能再走 launchOrToggleApp 的「当前前台 → 最小化」分支
             if let existing = manager.sessions.first(where: {
-                $0.id == app.dataUUID || $0.app.folderName == app.folderName
+                $0.id == app.dataUUID
             }) {
                 let sessionID = existing.id
                 // 直接以目标会话为落点关闭切换器：避免先飞回旧焦点卡片、再播一次聚焦，形成两次过渡

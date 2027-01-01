@@ -18,6 +18,60 @@ public final class IPAParserService {
     
     private init() {}
     
+    /// 容错解压整个 IPA 压缩包到目标目录。
+    /// 部分第三方重打包工具（如飞网/爱思助手类）会把 `Payload/` 等目录条目写成普通文件属性（0100755 而非 040755），
+    /// ZIPFoundation 会将其判定为 .file，先落成 0 字节文件，随后嵌套条目创建目录时报
+    /// “无法将文件“Payload”保存在文件夹“official_sign_xxx”中，因为已存在同名文件”。
+    /// 这里统一把以 `/` 结尾或类型为目录的条目按目录处理，并对目标路径做存在性清理与词法越界校验。
+    public static func extractIPAArchive(_ archive: Archive, to destinationDir: URL, logPrefix: String = "[IPAParser]") {
+        let fm = FileManager.default
+        let rootLexPath = destinationDir.standardized.path
+        for entry in archive {
+            var rawPath = entry.path.replacingOccurrences(of: "\\", with: "/")
+            while rawPath.hasPrefix("./") {
+                rawPath = String(rawPath.dropFirst(2))
+            }
+            while rawPath.hasPrefix("/") {
+                rawPath = String(rawPath.dropFirst())
+            }
+            if rawPath.isEmpty || rawPath.hasPrefix("__MACOSX/") || rawPath.contains("/__MACOSX/") {
+                continue
+            }
+            let components = rawPath.split(separator: "/")
+            if components.isEmpty || components.contains("..") {
+                continue
+            }
+            let destinationURL = destinationDir.appendingPathComponent(rawPath)
+            let destLexPath = destinationURL.standardized.path
+            guard destLexPath == rootLexPath || destLexPath.hasPrefix(rootLexPath + "/") else {
+                continue
+            }
+            let isDirectoryEntry = entry.type == .directory || rawPath.hasSuffix("/")
+            if isDirectoryEntry {
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: destinationURL.path, isDirectory: &isDir), !isDir.boolValue {
+                    try? fm.removeItem(at: destinationURL)
+                }
+                try? fm.createDirectory(at: destinationURL, withIntermediateDirectories: true)
+                continue
+            }
+            try? fm.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if fm.fileExists(atPath: destinationURL.path) {
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: destinationURL.path, isDirectory: &isDir), isDir.boolValue {
+                    // 目录与文件条目同名冲突时优先保留目录内容，跳过该异常文件条目
+                    continue
+                }
+                try? fm.removeItem(at: destinationURL)
+            }
+            do {
+                _ = try archive.extract(entry, to: destinationURL, skipCRC32: true, allowUncontainedSymlinks: true)
+            } catch {
+                NSLog("%@ 解压条目 %@ 警告: %@ (已容错继续)", logPrefix, rawPath, error.localizedDescription)
+            }
+        }
+    }
+    
     /// 从外部导入的 IPA 快速解析元数据（仅按需提取 Info.plist 与图标，毫秒级响应）
     public func inspectIPA(at ipaURL: URL) throws -> IPAMetadata {
         let fileManager = FileManager.default
@@ -402,6 +456,8 @@ public final class IPAParserService {
         reuseHostExtensionProfiles: Bool = false,
         hostPluginsToEmbed: [(manifest: GnoixPluginManifest, directory: URL)] = [],
         hostExtensionsToEmbed: [URL] = [],
+        installSettings: PreInstallSettings? = nil,
+        sharedTweaksDir: URL? = nil,
         onExtensionsRemoved: (([(name: String, reason: String)]) -> Void)? = nil,
         progressHandler: ((String, Double) -> Void)? = nil
     ) throws -> URL {
@@ -421,15 +477,7 @@ public final class IPAParserService {
         
         progressHandler?("正在解压 Payload 应用资源包...", 0.25)
         usleep(60_000)
-        for entry in archive {
-            let destinationURL = tempExtractDir.appendingPathComponent(entry.path)
-            try fileManager.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: nil)
-            do {
-                _ = try archive.extract(entry, to: destinationURL, skipCRC32: true, allowUncontainedSymlinks: true)
-            } catch {
-                NSLog("[IPAParser] 解压条目 %@ 警告: %@ (已容错继续)", entry.path, error.localizedDescription)
-            }
-        }
+        Self.extractIPAArchive(archive, to: tempExtractDir)
         
         // 2. 定位 Payload/*.app
         let payloadDir = tempExtractDir.appendingPathComponent("Payload")
@@ -665,6 +713,29 @@ public final class IPAParserService {
             } catch {
                 // 插件内嵌失败不应阻塞宿主更新；Documents/Plugins 源库保留，更新后仍可手动内嵌
                 NSLog("[IPAParser] ⚠️ 宿主更新自动内嵌插件失败（插件源库仍保留待手动内嵌）: %@", error.localizedDescription)
+            }
+        }
+
+        // 4.6 安装前自定义配置（图标 / 版本 / 文件共享 / 机型限制 / 最低系统版本 / Watch 瘦身 / dylib/deb 注入）
+        if let settings = installSettings {
+            if let rawName = settings.trimmedDisplayName {
+                AppBundleDisplayName.applyOverride(rawName, toAppBundle: appURL, fileManager: fileManager)
+            }
+            let customLogs = AppBundleCustomizer.applyInfoPlistAndCleanup(settings, toAppBundle: appURL, fileManager: fileManager)
+            for line in customLogs {
+                progressHandler?(line, 0.67)
+            }
+            let tweakRes = AppBundleCustomizer.injectTweaksForSpringboard(
+                settings,
+                intoAppBundle: appURL,
+                sharedTweaksDir: sharedTweaksDir,
+                fileManager: fileManager
+            )
+            if !tweakRes.injected.isEmpty {
+                progressHandler?("已注入 \(tweakRes.injected.count) 个插件到 Frameworks", 0.675)
+            }
+            for warn in tweakRes.warnings {
+                NSLog("[IPAParser] ⚠️ 插件注入提示: %@", warn)
             }
         }
 
@@ -986,6 +1057,31 @@ public final class IPAParserService {
         
         return trimmed
     }
+
+    /// 校验单个 Bundle ID 分段是否符合苹果 10 位混合字母数字 Team ID 格式
+    private static func isTenCharAppleTeamIDSegment(_ segment: String) -> Bool {
+        segment.count == 10
+            && segment.allSatisfy { $0.isLetter || $0.isNumber }
+            && segment.contains { $0.isNumber }
+            && segment.contains { $0.isLetter }
+    }
+
+    /// 从 Bundle ID 提取苹果 10 位混合字母数字 Team ID（支持末尾 `.TEAMID` 以及扩展倒数第二段 `.TEAMID.ext`）
+    public static func extractEmbeddedTeamID(from bundleID: String) -> String? {
+        let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parts = trimmed.components(separatedBy: ".")
+        if parts.count >= 3, let last = parts.last, isTenCharAppleTeamIDSegment(last) {
+            return last.uppercased()
+        }
+        if parts.count >= 4 {
+            let secondToLast = parts[parts.count - 2]
+            if isTenCharAppleTeamIDSegment(secondToLast) {
+                return secondToLast.uppercased()
+            }
+        }
+        return nil
+    }
     
     /// SideStore 官方标准：生成符合 Apple 规范的基础 Bundle ID
     /// 核心铁律：底层的 isideload / apple_codesign 会且仅会在 Mach-O 代码签名时，
@@ -1031,15 +1127,7 @@ public final class IPAParserService {
             throw NSError(domain: "IPAParserError", code: 20, userInfo: [NSLocalizedDescriptionKey: "无法打开待签名 IPA 文件"])
         }
         
-        for entry in archive {
-            let destinationURL = tempExtractDir.appendingPathComponent(entry.path)
-            try fileManager.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: nil)
-            do {
-                _ = try archive.extract(entry, to: destinationURL, skipCRC32: true, allowUncontainedSymlinks: true)
-            } catch {
-                NSLog("[IPAParser] 解压条目 %@ 警告: %@ (已容错继续)", entry.path, error.localizedDescription)
-            }
-        }
+        Self.extractIPAArchive(archive, to: tempExtractDir)
         
         // 2. 定位 Payload/*.app
         let payloadDir = tempExtractDir.appendingPathComponent("Payload")

@@ -72,6 +72,29 @@ public final class GnoixMultitaskBridge: NSObject {
         }
     }
 
+    /// 零磁盘 I/O 的已安装沙盒应用快照，供 LCSwitcher 宿主侧边栏即时渲染使用
+    @objc public func cachedInstalledAppsSnapshot() -> NSArray {
+        let containerMgr = GnoixContainerManager.shared
+        let apps = ContainerDataProfileManager.shared.expandedDisplayApps(containerMgr.installedApps)
+        let result: [NSDictionary] = apps.map { app in
+            var dict: [String: Any] = [
+                "name": app.name,
+                "folderName": app.folderName,
+                "bundleId": app.bundleId,
+                "version": app.version,
+                "dataUUID": app.dataUUID,
+                "appPath": app.appURL.path,
+                "isJITEnabled": NSNumber(value: app.isJITEnabled),
+                "isPinned": NSNumber(value: containerMgr.isAppPinned(id: app.id.split(separator: "#").first.map(String.init) ?? app.id))
+            ]
+            if let icon = app.iconImage {
+                dict["icon"] = icon
+            }
+            return dict as NSDictionary
+        }
+        return result as NSArray
+    }
+
     /// 抓取会话当前画面，供卡片切换器做 iOS 后台式实时预览
     @objc(snapshotSessionWithDataUUID:)
     public func snapshotSession(dataUUID: String) -> UIImage? {
@@ -121,7 +144,7 @@ public final class GnoixMultitaskBridge: NSObject {
     /// 轻点应用图标：前台应用最小化、后台运行应用置顶、未运行应用以多任务启动
     @objc public func launchOrToggleApp(folderName: String, dataUUID: String) {
         let mgr = GnoixMultitaskManager.shared
-        if let existing = mgr.sessions.first(where: { $0.id == dataUUID || $0.app.folderName == folderName }) {
+        if let existing = mgr.sessions.first(where: { $0.id == dataUUID }) {
             if existing.isTerminatedInBackground || !existing.isRunning {
                 mgr.restoreAndFocus(sessionID: existing.id)
             } else if existing.isInPiP {
@@ -135,8 +158,14 @@ public final class GnoixMultitaskBridge: NSObject {
         }
 
         let containerMgr = GnoixContainerManager.shared
-        if let app = containerMgr.installedApps.first(where: { $0.dataUUID == dataUUID || $0.folderName == folderName }) {
-            GnoixContainerService.shared.launchAppInMultitask(app)
+        // dataUUID 精确匹配优先；installedApps 每 .app 只有一个条目（当前默认容器），
+        // 非默认容器走 launchOrFocus 直接指定 dataUUID，不能用默认容器条目冒充。
+        if let app = containerMgr.installedApps.first(where: { $0.folderName == folderName }) {
+            if app.dataUUID == dataUUID || dataUUID.isEmpty {
+                GnoixContainerService.shared.launchAppInMultitask(app)
+            } else {
+                mgr.launchOrFocus(app: app, dataUUID: dataUUID)
+            }
         }
     }
 
@@ -195,6 +224,28 @@ public final class GnoixMultitaskBridge: NSObject {
         let mgr = GnoixMultitaskManager.shared
         guard let targetID = focusedSessionUUID ?? mgr.sessions.last?.id else { return }
         mgr.toggleOrientation(for: targetID)
+    }
+
+    /// 当前焦点窗口是否处于横屏状态（供侧边栏插件刷新按钮高亮）
+    @objc public var isFocusedLandscape: Bool {
+        let mgr = GnoixMultitaskManager.shared
+        guard let targetID = focusedSessionUUID,
+              let session = mgr.sessions.first(where: {
+                  $0.id == targetID && $0.isRunning && !$0.isTerminatedInBackground && !$0.isMinimized && !$0.isInPiP
+              }) else {
+            return false
+        }
+        return GnoixMultitaskOverlayController.shared.isLandscapeActive(for: session)
+    }
+
+    /// 侧边栏插件调用：手动强制切换当前焦点窗口横屏/竖屏（不依赖客态自己上报转屏）
+    @objc public func toggleFocusedLandscape() {
+        let mgr = GnoixMultitaskManager.shared
+        guard let targetID = focusedSessionUUID ?? mgr.sessions.last(where: {
+            $0.isRunning && !$0.isTerminatedInBackground && !$0.isMinimized && !$0.isInPiP
+        })?.id else { return }
+        mgr.toggleForcedLandscape(for: targetID)
+        notifySessionsChanged()
     }
 
     /// 广播多任务会话状态变化，通知侧边栏插件即时刷新 UI

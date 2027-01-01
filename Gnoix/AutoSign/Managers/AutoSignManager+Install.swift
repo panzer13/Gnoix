@@ -7,6 +7,43 @@ import ZIPFoundation
 extension AutoSignManager {
     // MARK: - 安装与重签外部第三方 IPA
 
+    /// 多账号安全匹配：判定列表中已有应用是否与目标安装应用为同一实例，防止同名但不同账号/Team 的应用互相覆盖
+    private func isSameManagedApp(
+        _ existing: SideloadedApp,
+        targetBundleID: String,
+        appName: String,
+        targetTeamID: String?,
+        targetAppleID: String?,
+        route: SigningRoute,
+        isCloneWithOverride: Bool,
+        isNewHostInstance: Bool
+    ) -> Bool {
+        if existing.bundleID.caseInsensitiveCompare(targetBundleID) == .orderedSame {
+            return true
+        }
+        if isCloneWithOverride || isNewHostInstance {
+            return false
+        }
+        guard existing.appName == appName, signingRoute(for: existing) == route else {
+            return false
+        }
+        if route == .appleID {
+            let existingTeam = authoritativeTeamID(for: existing) ?? ""
+            let targetTeam = (targetTeamID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !existingTeam.isEmpty && !targetTeam.isEmpty &&
+                existingTeam.caseInsensitiveCompare(targetTeam) != .orderedSame {
+                return false
+            }
+            let existingEmail = (existing.signedAppleID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let targetEmail = (targetAppleID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !existingEmail.isEmpty && !targetEmail.isEmpty &&
+                existingEmail.caseInsensitiveCompare(targetEmail) != .orderedSame {
+                return false
+            }
+        }
+        return true
+    }
+
     /// 参考 SideStore 的扩展处理交互：
     /// 先用系统原生弹窗提供「保留扩展（使用主描述文件）/ 选择要保留的扩展 / 移除全部扩展 / 取消」，
     /// 只有用户主动点「选择要保留的扩展」时才进入详细勾选页，避免每次安装都先弹一整页列表。
@@ -70,7 +107,39 @@ extension AutoSignManager {
                 alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in
                     finish(.cancel)
                 })
-                topVC.present(alert, animated: true)
+                @MainActor
+                func presentAlertSafely(attempt: Int) {
+                    guard let vc = self.topViewControllerForPresenting() else {
+                        if attempt < 10 {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                MainActor.assumeIsolated { presentAlertSafely(attempt: attempt + 1) }
+                            }
+                        } else {
+                            finish(extensions.isEmpty ? .removeAll : .keepAll)
+                        }
+                        return
+                    }
+                    if vc.isBeingDismissed || vc.isBeingPresented || vc.presentedViewController != nil {
+                        if attempt < 10 {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                MainActor.assumeIsolated { presentAlertSafely(attempt: attempt + 1) }
+                            }
+                        } else {
+                            finish(extensions.isEmpty ? .removeAll : .keepAll)
+                        }
+                        return
+                    }
+                    vc.present(alert, animated: true)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        MainActor.assumeIsolated {
+                            if !didResume && alert.presentingViewController == nil {
+                                NSLog("[AutoSignManager] ⚠️ 扩展选择弹窗未能成功呈现，自动回退默认选项以防卡死")
+                                finish(extensions.isEmpty ? .removeAll : .keepAll)
+                            }
+                        }
+                    }
+                }
+                MainActor.assumeIsolated { presentAlertSafely(attempt: 0) }
             }
         }
 
@@ -138,6 +207,7 @@ extension AutoSignManager {
         targetBundleIDOverride: String? = nil,
         keepExtensionsOverride: Bool? = nil,
         signingRouteOverride: SigningRoute? = nil,
+        appleIDOverride: String? = nil,
         certReuseContextOverride: CertReuseRetryContext? = nil
     ) async -> (success: Bool, signedURL: URL?, message: String) {
         guard !isProcessing else {
@@ -147,6 +217,7 @@ extension AutoSignManager {
         // 双签名通道：显式参数 > 安装弹窗本次选择 > 配置默认偏好 > 自动（有 P12 优先 P12，否则 Apple ID）
         let routeResolution = resolveInstallSigningRoute(explicitOverride: signingRouteOverride)
         guard let resolvedRoute = routeResolution.route else {
+            self.pendingInstallAppleID = nil
             let err = routeResolution.error ?? "尚未配置可用的签名方式"
             statusMessage = err
             logSigning(">>> ❌ \(err)")
@@ -154,11 +225,47 @@ extension AutoSignManager {
         }
         logSigning(">>> 本次签名通道: \(resolvedRoute.title)")
 
+        // 消费安装弹窗中仅针对本次安装选中的 Apple ID（绝不改动当前页面选中账号）
+        let requestedAppleID: String? = {
+            let pending = self.pendingInstallAppleID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.pendingInstallAppleID = nil
+            if let explicit = appleIDOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+                return explicit
+            }
+            return (pending?.isEmpty == false) ? pending : nil
+        }()
+
+        var scopedAccountSnapshot: ScopedAppleAccountSnapshot? = nil
+        if resolvedRoute == .appleID,
+           let targetEmail = requestedAppleID,
+           targetEmail.caseInsensitiveCompare(config.appleID.trimmingCharacters(in: .whitespacesAndNewlines)) != .orderedSame {
+            guard let snap = beginScopedAppleAccount(email: targetEmail) else {
+                let err = "无法切换至所选签名账号 \(targetEmail)，已中止安装。"
+                statusMessage = err
+                logSigning(">>> ❌ \(err)")
+                return (false, nil, err)
+            }
+            scopedAccountSnapshot = snap
+            logSigning(">>> 👤 本次安装使用账号: \(targetEmail)（不改变当前页面选中账号）")
+        }
+        defer {
+            if let scopedAccountSnapshot {
+                restoreScopedAccountSnapshot(scopedAccountSnapshot)
+            }
+        }
+
         // 恰时 Team 选择：仅 Apple ID 7 天签名通道需要，多 Team 且无记忆/无历史时先引导用户选定签名 Team
         if resolvedRoute == .appleID && isLoggedInApple {
             guard await ensureTeamSelectionForInteractiveUse() else {
                 return (false, nil, "已取消签名 Team 选择，未执行安装")
             }
+        }
+
+        let capturedInstallSettings = self.pendingInstallSettings
+        self.pendingInstallSettings = nil
+        let isExportOnly = capturedInstallSettings?.exportOnlyWithoutInstall == true
+        defer {
+            capturedInstallSettings?.cleanupStagedTweaks()
         }
 
         let effectiveBundleIDOverride: String? = {
@@ -168,13 +275,17 @@ extension AutoSignManager {
             if let pending = self.pendingTargetBundleIDOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty {
                 return pending
             }
+            if let fromSettings = capturedInstallSettings?.trimmedBundleID {
+                return fromSettings
+            }
             return nil
         }()
         self.pendingTargetBundleIDOverride = nil
         let capturedDisplayName: String? = {
             let raw = self.pendingInstallDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines)
             self.pendingInstallDisplayName = nil
-            return (raw?.isEmpty == false) ? raw : nil
+            if let raw, !raw.isEmpty { return raw }
+            return capturedInstallSettings?.trimmedDisplayName
         }()
 
         let operationStart = Date()
@@ -186,8 +297,8 @@ extension AutoSignManager {
         signingLogs = [">>> [Gnoix Signer] 正在初始化签名引擎..."]
         progress = 0.08
 
-        // 核心前置门禁：Apple ID 7 天签名通道必须已具备设备配对文件与可用通道；独立 P12 证书走本地 OTA 无需回环
-        if resolvedRoute == .appleID {
+        // 核心前置门禁：Apple ID 7 天签名安装（非仅导出）必须已具备设备配对文件与可用通道；独立 P12 证书走本地 OTA 无需回环
+        if resolvedRoute == .appleID && !isExportOnly {
             guard let pairing = pairingFile, pairing.hasValidCredentials else {
                 isProcessing = false
                 progress = 0.0
@@ -220,6 +331,8 @@ extension AutoSignManager {
         statusMessage = "正在解析 \(url.lastPathComponent) 架构与配置..."
         logSigning(">>> 正在快速检查 IPA 架构与元数据...")
         try? await Task.sleep(nanoseconds: 60_000_000)
+
+        var capturedKeepExtensions: Bool? = keepExtensionsOverride
 
         do {
             // A. 毫秒级提取元数据
@@ -318,6 +431,25 @@ extension AutoSignManager {
             if let explicit = keepExtensionsOverride {
                 resolvedKeepExtensions = explicit
                 resolvedAllowedExtensionNames = explicit ? Set(detectedExtensions) : Set<String>()
+            } else if let mode = capturedInstallSettings?.extensionMode, mode != .automatic {
+                switch mode {
+                case .keepAllCompatible:
+                    resolvedKeepExtensions = !detectedExtensions.isEmpty
+                    resolvedAllowedExtensionNames = Set(detectedExtensions)
+                    logSigning(">>> ✅ 按安装设置：保留全部兼容扩展 (\(detectedExtensions.count) 个)")
+                case .removeAll:
+                    resolvedKeepExtensions = false
+                    resolvedAllowedExtensionNames = Set<String>()
+                    logSigning(">>> 🧹 按安装设置：移除全部扩展仅签主应用")
+                case .custom(let names):
+                    let kept = names.intersection(Set(detectedExtensions))
+                    resolvedAllowedExtensionNames = kept
+                    resolvedKeepExtensions = !kept.isEmpty
+                    logSigning(">>> 🧩 按安装设置：保留指定扩展 \(kept.count)/\(detectedExtensions.count) 个")
+                case .automatic:
+                    resolvedKeepExtensions = false
+                    resolvedAllowedExtensionNames = nil
+                }
             } else if !rawDetectedExtensions.isEmpty {
                 logSigning(">>> 🔍 检测到 IPA 包含 \(rawDetectedExtensions.count) 个扩展，可共用 \(detectedExtensions.count) 个，自动跳过 \(disabledExtensionsForSheet.count) 个")
                 statusMessage = "检测到 \(detectedExtensions.count) 个扩展组件，等待选择保留或移除..."
@@ -346,16 +478,26 @@ extension AutoSignManager {
                 resolvedKeepExtensions = false
                 resolvedAllowedExtensionNames = nil
             }
+            capturedKeepExtensions = resolvedKeepExtensions
             try? await Task.sleep(nanoseconds: 80_000_000)
 
-            // 检查 3 个 App ID 槽位限制（仅限免费 Apple ID，导入独立/长期证书或显式复用已占用 App ID 则不误拦截）
+            // 自动适配 3 应用限制：不再前端硬拦截，交由系统 installd 实裁（兼容付费账号与 3 App Bypass）
             let existingIdx = sideloadedApps.firstIndex(where: {
                 if let overrideID = effectiveBundleIDOverride, !overrideID.isEmpty {
                     let normOverride = IPAParserService.normalizeBundleIdentifier(overrideID, specificTeamID: currentEffectiveTeamID)
                     let normItem = IPAParserService.normalizeBundleIdentifier($0.bundleID, specificTeamID: currentEffectiveTeamID)
                     return $0.bundleID.caseInsensitiveCompare(overrideID) == .orderedSame || (!normOverride.isEmpty && normOverride == normItem)
                 }
-                return $0.bundleID == metadata.bundleID || $0.appName == effectiveAppName
+                return isSameManagedApp(
+                    $0,
+                    targetBundleID: metadata.bundleID,
+                    appName: effectiveAppName,
+                    targetTeamID: currentEffectiveTeamID,
+                    targetAppleID: config.appleID,
+                    route: resolvedRoute,
+                    isCloneWithOverride: isCloneWithOverride,
+                    isNewHostInstance: false
+                )
             })
             let activeNonBootstrapCount = (isCloneWithOverride
                 ? sideloadedApps.filter { !$0.isHostApp }
@@ -365,18 +507,12 @@ extension AutoSignManager {
             let resolvedHostBundleIDOverride: String? = effectiveBundleIDOverride
                 ?? (isHostNonStandardNewInstall && resolvedRoute == .appleID ? GnoixHostIdentity.canonicalBundleID : nil)
             let willConsumeNewSlot = (!isTargetHostApp && existingIdx == nil && !isCloneWithOverride) || isHostNonStandardNewInstall
-            if resolvedRoute == .appleID && willConsumeNewSlot && activeNonBootstrapCount >= 3 {
-                isProcessing = false
-                progress = 0.0
-                let limitMsg: String = {
-                    if isHostNonStandardNewInstall {
-                        return "当前运行的 Gnoix（\(hostBundleID)）与规范 ID（\(GnoixHostIdentity.canonicalBundleID ?? "cn.oily.gnoix.<TeamID>")）不同，本次将作为新应用安装到桌面。\n\n免费 Apple ID 最多同时激活 3 个桌面应用（当前 \(activeNonBootstrapCount)/3），请先在桌面卸载一个自签应用腾出名额后再试。"
-                    }
-                    return "免费 Apple ID 最多同时激活 3 个桌面应用（当前 \(activeNonBootstrapCount)/3）。请先长按已安装应用选择「休眠」或「卸载」释放名额，或在安装时复用已有 App ID。"
-                }()
-                statusMessage = limitMsg
-                logSigning(">>> ❌ \(limitMsg)")
-                return (false, nil, limitMsg)
+            if !isThreeAppLimitBypassed && resolvedRoute == .appleID && willConsumeNewSlot && activeNonBootstrapCount >= 3 {
+                if isAutoThreeAppBypassAvailable {
+                    logSigning(">>> 🔓 当前已有 \(activeNonBootstrapCount) 个活跃 Apple ID 应用；若系统 installd 返回 3 应用上限，将自动执行 3 App 突破并重试安装...")
+                } else {
+                    logSigning(">>> ℹ️ 当前已有 \(activeNonBootstrapCount) 个活跃 Apple ID 应用，若未开启 3 应用突破或非付费账号，系统 installd 可能会拒绝安装；正在继续尝试...")
+                }
             }
 
             var packageToInstall = url
@@ -438,7 +574,8 @@ extension AutoSignManager {
                 var signedIPAURL: URL!
 
                 let hasStoredToken = AppleAuthService.shared.getStoredSessionToken() != nil
-                let preferOfficialChannel = isCloneWithOverride || isHostNonStandardNewInstall || (resolvedHostBundleIDOverride != nil) || hasStoredToken || isLoggedInApple
+                let hasBundleMutations = capturedInstallSettings?.hasBundleMutations == true
+                let preferOfficialChannel = isCloneWithOverride || isHostNonStandardNewInstall || (resolvedHostBundleIDOverride != nil) || hasStoredToken || isLoggedInApple || hasBundleMutations
 
                 if preferOfficialChannel {
                     do {
@@ -450,7 +587,8 @@ extension AutoSignManager {
                             targetBundleIDOverride: resolvedHostBundleIDOverride,
                             keepExtensions: resolvedKeepExtensions,
                             allowedExtensionNames: resolvedAllowedExtensionNames,
-                            displayNameOverride: displayNameOverride
+                            displayNameOverride: displayNameOverride,
+                            installSettings: capturedInstallSettings
                         )
                         self.logSigning(">>> 🎉 Apple 官方通道签名成功！")
                     } catch {
@@ -476,7 +614,8 @@ extension AutoSignManager {
                                 targetBundleIDOverride: resolvedHostBundleIDOverride,
                                 keepExtensions: resolvedKeepExtensions,
                                 allowedExtensionNames: resolvedAllowedExtensionNames,
-                                displayNameOverride: displayNameOverride
+                                displayNameOverride: displayNameOverride,
+                                installSettings: capturedInstallSettings
                             ) {
                                 (signedAppURL, signedIPAURL) = res
                                 fallbackSuccess = true
@@ -554,8 +693,8 @@ extension AutoSignManager {
                 // packageToInstall 优先指向重新打包完成的完整已签名 .ipa 文件 (保留全部 Unix 权限与符号链接)
                 packageToInstall = signedIPAURL
 
-                // 记录签名的 IPA 文件供管理与导出
-                if let idx = sideloadedApps.firstIndex(where: { $0.appName == effectiveAppName }) {
+                // 记录签名的 IPA 文件供管理与导出（严格按 Bundle ID 匹配，防止同名跨账号覆盖）
+                if let idx = sideloadedApps.firstIndex(where: { $0.bundleID.caseInsensitiveCompare(finalBundleID) == .orderedSame }) {
                     sideloadedApps[idx].localIPAPath = signedIPAURL.path
                 }
             } else if resolvedRoute == .customCertificate, let creds = SigningEngine.shared.getActiveCustomSigningCredentialsData() {
@@ -642,6 +781,8 @@ extension AutoSignManager {
                     reuseHostExtensionProfiles: isGnoixHostUpdate,
                     hostPluginsToEmbed: hostPluginsToEmbed,
                     hostExtensionsToEmbed: hostExtensionsToEmbed,
+                    installSettings: capturedInstallSettings,
+                    sharedTweaksDir: GnoixContainerManager.shared.sharedTweaksDirectory,
                     onExtensionsRemoved: { removed in
                         removedExtensionsByProfile = removed
                     },
@@ -672,6 +813,18 @@ extension AutoSignManager {
                 return (false, nil, noCertMsg)
             }
 
+            // 仅修改并导出已签名 IPA（不注册管理列表、不安装到桌面）
+            if isExportOnly {
+                signingCompletedSuccessfully = true
+                lastSignedPackageURL = packageToInstall
+                isProcessing = false
+                progress = 1.0
+                let exportMsg = "已按安装设置完成修改与签名，可直接导出分享 IPA"
+                statusMessage = exportMsg
+                logSigning(">>> 📦 \(exportMsg): \(packageToInstall.lastPathComponent)")
+                return (true, packageToInstall, exportMsg)
+            }
+
             // C. 加入管理列表 (保存应用真实图标)
             logSigning(">>> 注册应用元数据至已安装列表...")
             let iconData = metadata.iconImage?.pngData() ?? metadata.iconImage?.jpegData(compressionQuality: 0.85)
@@ -688,11 +841,14 @@ extension AutoSignManager {
                 }
                 return Date().addingTimeInterval(7 * 86400)
             }()
+            let resolvedNewTeamID: String? = resolvedRoute == .appleID
+                ? (IPAParserService.extractEmbeddedTeamID(from: finalBundleID) ?? currentEffectiveTeamID)
+                : nil
             let signedCertFingerprint: String? = {
                 if resolvedRoute == .customCertificate {
                     return customCertInfo?.fingerprint ?? certInfo.fingerprint
                 }
-                let sha = effectiveSigningCertSHA1
+                let sha = effectiveSigningCertSHA1(forEmail: config.appleID, teamID: resolvedNewTeamID)
                 return sha.isEmpty ? nil : sha
             }()
 
@@ -713,11 +869,22 @@ extension AutoSignManager {
                 expirationDate: realExpirationDate,
                 localIPAPath: persistentIPAPath,
                 signedCertSHA1: signedCertFingerprint,
+                teamID: resolvedNewTeamID,
+                signedAppleID: resolvedRoute == .appleID ? (config.appleID.isEmpty ? nil : config.appleID) : nil,
                 needsReinstall: false
             )
 
             if let idx = sideloadedApps.firstIndex(where: {
-                $0.bundleID.caseInsensitiveCompare(finalBundleID) == .orderedSame || (!isCloneWithOverride && !isNewHostInstance && $0.appName == effectiveAppName)
+                isSameManagedApp(
+                    $0,
+                    targetBundleID: finalBundleID,
+                    appName: effectiveAppName,
+                    targetTeamID: resolvedNewTeamID,
+                    targetAppleID: newApp.signedAppleID,
+                    route: resolvedRoute,
+                    isCloneWithOverride: isCloneWithOverride,
+                    isNewHostInstance: isNewHostInstance
+                )
             }) {
                 let oldBundleID = sideloadedApps[idx].bundleID
                 if oldBundleID.caseInsensitiveCompare(finalBundleID) != .orderedSame {
@@ -784,13 +951,14 @@ extension AutoSignManager {
                 if let pairing = pairingFile, pairing.hasValidCredentials {
                     progress = 0.70
                     statusMessage = "正在安装《\(effectiveAppName)》至主屏幕..."
-                    if isTargetHostApp {
+                    if isTargetHostApp && !isNewHostInstance {
                         await HostUpdatePreparation.prepareForHostUpdate(stopVPN: true)
                     }
 
                     let targetIPAURL = packageToInstall
                     var installedSuccessfully = false
                     var lastInstallErrorDesc: String = "未知安装错误"
+                    var didRunAutoThreeAppBypass = false
 
                     // 0. 安装前环境与配置自检 (排查配对文件、Bundle ID 与 VPN/代理网卡冲突)
                     let preflight = performInstallPreflightCheck(bundleID: finalBundleID, pairing: pairing)
@@ -808,15 +976,44 @@ extension AutoSignManager {
                         return (false, packageToInstall, errMsg)
                     }
 
-                    // 🌟 iOS 17.0 ~ 17.3：CoreDeviceProxy 尚不存在，优先恢复 SideStore 官方 Minimuxer 通道
-                    // （该通道在旧版本中已验证可用；minimuxer 内部会处理 lockdownd heartbeat 与 AFC/instproxy 细节）
-                    let osVer = ProcessInfo.processInfo.operatingSystemVersion
-                    let isPre174 = (osVer.majorVersion < 17) || (osVer.majorVersion == 17 && osVer.minorVersion < 4)
-                    if !installedSuccessfully && isPre174 && pairing.hasLockdownCredentials && !CellularNetworkChecker.shared.isNoWiFi {
-                        logSigning(">>> [桌面安装] 检测到 iOS \(osVer.majorVersion).\(osVer.minorVersion) Lockdown 配对，优先调用 Minimuxer 官方通道...")
-                        do {
-                            try await Task.detached(priority: .userInitiated) {
-                                try await MinimuxerService.shared.installApp(
+                    for installAttempt in 0..<2 {
+                        installedSuccessfully = false
+                        lastInstallErrorDesc = "未知安装错误"
+                        var attemptErrorTexts: [String] = []
+                        // 🌟 iOS 17.0 ~ 17.3：CoreDeviceProxy 尚不存在，优先恢复 SideStore 官方 Minimuxer 通道
+                        // （该通道在旧版本中已验证可用；minimuxer 内部会处理 lockdownd heartbeat 与 AFC/instproxy 细节）
+                        let osVer = ProcessInfo.processInfo.operatingSystemVersion
+                        let isPre174 = (osVer.majorVersion < 17) || (osVer.majorVersion == 17 && osVer.minorVersion < 4)
+                        if !installedSuccessfully && isPre174 && pairing.hasLockdownCredentials && !CellularNetworkChecker.shared.isNoWiFi {
+                            logSigning(">>> [桌面安装] 检测到 iOS \(osVer.majorVersion).\(osVer.minorVersion) Lockdown 配对，优先调用 Minimuxer 官方通道...")
+                            do {
+                                try await Task.detached(priority: .userInitiated) {
+                                    try await MinimuxerService.shared.installApp(
+                                        packageURL: targetIPAURL,
+                                        bundleID: finalBundleID,
+                                        pairingFile: pairing
+                                    ) { [weak self] status, p in
+                                        Task { @MainActor [weak self] in
+                                            self?.statusMessage = status
+                                            self?.progress = 0.70 + p * 0.30
+                                        }
+                                    }
+                                }.value
+                                installedSuccessfully = true
+                                logSigning(">>> [桌面安装] 🎉 Minimuxer 通道安装成功！")
+                            } catch {
+                                let miniErr = error.localizedDescription
+                                lastInstallErrorDesc = miniErr
+                                attemptErrorTexts.append(miniErr)
+                                NSLog("[AutoSignManager] Minimuxer 桌面安装失败: %@", miniErr)
+                            }
+                        }
+
+                        // 原生 IDevice 隧道直装通道 (支持 iOS 17+ RemotePairing RSD 与传统 Lockdown)
+                        if !installedSuccessfully && (pairing.hasRemotePairingCredentials || pairing.hasLockdownCredentials) {
+                            logSigning(">>> [桌面安装] 正在通过原生 IDevice (CDTunnel / Lockdown) 通道直装写入桌面...")
+                            do {
+                                try await SideRemoteInstallerService.shared.installIPA(
                                     packageURL: targetIPAURL,
                                     bundleID: finalBundleID,
                                     pairingFile: pairing
@@ -826,47 +1023,46 @@ extension AutoSignManager {
                                         self?.progress = 0.70 + p * 0.30
                                     }
                                 }
-                            }.value
-                            installedSuccessfully = true
-                            logSigning(">>> [桌面安装] 🎉 Minimuxer 通道安装成功！")
-                        } catch {
-                            let miniErr = error.localizedDescription
-                            lastInstallErrorDesc = miniErr
-                            NSLog("[AutoSignManager] Minimuxer 桌面安装失败: %@", miniErr)
-                        }
-                    }
-
-                    // 原生 IDevice 隧道直装通道 (支持 iOS 17+ RemotePairing RSD 与传统 Lockdown)
-                    if !installedSuccessfully && (pairing.hasRemotePairingCredentials || pairing.hasLockdownCredentials) {
-                        logSigning(">>> [桌面安装] 正在通过原生 IDevice (CDTunnel / Lockdown) 通道直装写入桌面...")
-                        do {
-                            try await SideRemoteInstallerService.shared.installIPA(
-                                packageURL: targetIPAURL,
-                                bundleID: finalBundleID,
-                                pairingFile: pairing
-                            ) { [weak self] status, p in
-                                Task { @MainActor [weak self] in
-                                    self?.statusMessage = status
-                                    self?.progress = 0.70 + p * 0.30
+                                installedSuccessfully = true
+                                logSigning(">>> [桌面安装] 🎉 原生 IDevice 隧道安装成功！")
+                            } catch {
+                                let rsdErr = (error as? SideRemoteInstallerService.FFIError)?.description ?? error.localizedDescription
+                                lastInstallErrorDesc = rsdErr
+                                attemptErrorTexts.append(rsdErr)
+                                if rsdErr.lowercased().contains("invalidhostid"),
+                                   self.pairingFile?.hasRemotePairingCredentials != true {
+                                    self.markPairingCredentialRejected()
                                 }
+                                NSLog("[AutoSignManager] IDevice 桌面安装失败: %@", rsdErr)
                             }
-                            installedSuccessfully = true
-                            logSigning(">>> [桌面安装] 🎉 原生 IDevice 隧道安装成功！")
-                        } catch {
-                            let rsdErr = (error as? SideRemoteInstallerService.FFIError)?.description ?? error.localizedDescription
-                            lastInstallErrorDesc = rsdErr
-                            if rsdErr.lowercased().contains("invalidhostid"),
-                               self.pairingFile?.hasRemotePairingCredentials != true {
-                                self.markPairingCredentialRejected()
-                            }
-                            NSLog("[AutoSignManager] IDevice 桌面安装失败: %@", rsdErr)
                         }
+
+                        if installAttempt == 0, !installedSuccessfully {
+                            let combinedErrorText = attemptErrorTexts.isEmpty
+                                ? lastInstallErrorDesc
+                                : attemptErrorTexts.joined(separator: "\n")
+                            let autoRes = await attemptAutoThreeAppBypassIfNeeded(
+                                errorText: combinedErrorText,
+                                appName: effectiveAppName,
+                                isFreeAppleIDRoute: resolvedRoute == .appleID
+                            )
+                            if autoRes.succeeded {
+                                didRunAutoThreeAppBypass = true
+                                progress = 0.70
+                                statusMessage = "正在重试安装《\(effectiveAppName)》至主屏幕..."
+                                continue
+                            }
+                            if autoRes.attempted, !autoRes.message.isEmpty {
+                                lastInstallErrorDesc += "\n自动突破：\(autoRes.message)"
+                            }
+                        }
+                        break
                     }
 
                     if installedSuccessfully {
                         notePairingAccepted()
                         signingCompletedSuccessfully = true
-                        installSuccessMessage = "《\(effectiveAppName)》已安装到桌面，请返回主屏幕查看。"
+                        installSuccessMessage = "《\(effectiveAppName)》已安装到桌面，请返回主屏幕查看。" + (didRunAutoThreeAppBypass ? "\n\n⚠️ 本次安装已自动执行 3 App 突破；建议重启 Gnoix 以退出进程级沙盒逃逸状态。" : "")
                         cleanupSignedOutputAfterInstall(
                             signedIPAURL: packageToInstall,
                             appBundleID: finalBundleID,
@@ -875,8 +1071,9 @@ extension AutoSignManager {
                         )
                     } else {
                         // 保持控制台打开且底部操作栏可用（不直接触发 showingAlert 顶掉 SigningConsoleCard），让用户可在控制台直接重试写入桌面或导出已签名 IPA
-                        logSigning(">>> ❌ 写入桌面受阻：\n\(lastInstallErrorDesc)")
-                        installSuccessMessage = "签名已完成，但写入桌面失败：\n\(lastInstallErrorDesc)\n\n可在控制台点击「写入桌面」重试，或点击「导出已签名 IPA」。"
+                        let friendlyInstallErr = formatFreeAppLimitErrorIfNeeded(lastInstallErrorDesc)
+                        logSigning(">>> ❌ 写入桌面受阻：\n\(friendlyInstallErr)")
+                        installSuccessMessage = "签名已完成，但写入桌面失败：\n\(friendlyInstallErr)\n\n可在控制台点击「写入桌面」重试，或点击「导出已签名 IPA」。"
                         isProcessing = false
                         progress = 0.0
                         statusMessage = installSuccessMessage
@@ -921,9 +1118,10 @@ extension AutoSignManager {
                 url: url,
                 stagedCopyURL: nil,
                 targetBundleIDOverride: effectiveBundleIDOverride,
-                keepExtensionsOverride: keepExtensionsOverride,
+                keepExtensionsOverride: capturedKeepExtensions,
                 signingRouteOverride: resolvedRoute,
-                displayNameOverride: capturedDisplayName
+                displayNameOverride: capturedDisplayName,
+                appleIDOverride: requestedAppleID
             )
             if consumeCertReuseBlock(
                 since: operationStart,
@@ -945,7 +1143,7 @@ extension AutoSignManager {
     }
 
     /// 内部执行应用重签与向 SpringBoard 桌面安装流程
-    public func performInstallAppToSpringboard(app: SideloadedApp, pairing: PairingFile, showAlertOnFailure: Bool = true) async -> (success: Bool, message: String) {
+    public func performInstallAppToSpringboard(app: SideloadedApp, pairing: PairingFile, showAlertOnFailure: Bool = true, expectedTeamID: String? = nil) async -> (success: Bool, message: String) {
         let resolvedIPAURL: URL? = {
             if app.isHostApp || app.bundleID == (Bundle.main.bundleIdentifier ?? "cn.oily.Gnoix") {
                 return packageHostAppToIPA(forceRepackage: true)
@@ -1006,7 +1204,8 @@ extension AutoSignManager {
                             (signedAppURL, signedIPAURL) = try await self.signIPAWithOfficialChannel(
                                 ipaURL: ipaURL,
                                 appName: app.appName,
-                                originalBundleID: app.bundleID
+                                originalBundleID: app.bundleID,
+                                expectedTeamID: expectedTeamID
                             )
                         } catch {
                             let errStr = error.localizedDescription
@@ -1050,7 +1249,8 @@ extension AutoSignManager {
                                 (signedAppURL, signedIPAURL) = try await self.signIPAWithOfficialChannel(
                                     ipaURL: ipaURL,
                                     appName: app.appName,
-                                    originalBundleID: app.bundleID
+                                    originalBundleID: app.bundleID,
+                                    expectedTeamID: expectedTeamID
                                 )
                             }
                         }
@@ -1062,7 +1262,7 @@ extension AutoSignManager {
                         finalBundleID = realID
                     }
                     didResignWithFreshProfile = true
-                    if let idx = sideloadedApps.firstIndex(where: { $0.appName == app.appName || $0.bundleID == app.bundleID }) {
+                    if let idx = sideloadedApps.firstIndex(where: { $0.bundleID.caseInsensitiveCompare(app.bundleID) == .orderedSame || $0.bundleID.caseInsensitiveCompare(finalBundleID) == .orderedSame }) {
                         sideloadedApps[idx].localIPAPath = signedIPAURL.path
                         sideloadedApps[idx].bundleID = finalBundleID
                         // expirationDate 不在此处写：安装尚未执行，提前落盘会让安装失败时也显示已续 7 天；改到安装成功分支统一写入
@@ -1092,67 +1292,99 @@ extension AutoSignManager {
         // 通过原生 IDevice 隧道安装
         var installSuccess = false
         var installErrorMessage = ""
+        var didRunAutoThreeAppBypass = false
 
-        // 🌟 iOS 17.0 ~ 17.3：CoreDeviceProxy 尚不存在，优先恢复已验证可用的 Minimuxer 官方通道
-        let osVer = ProcessInfo.processInfo.operatingSystemVersion
-        let isPre174 = (osVer.majorVersion < 17) || (osVer.majorVersion == 17 && osVer.minorVersion < 4)
-        if !installSuccess && isPre174 && pairing.hasLockdownCredentials && !CellularNetworkChecker.shared.isNoWiFi {
-            do {
-                NSLog("[AutoSignManager] 正在通过 Minimuxer 本地通道写入桌面《%@》...", app.appName)
-                try await Task.detached(priority: .userInitiated) {
-                    try await MinimuxerService.shared.installApp(
+        for installAttempt in 0..<2 {
+            installSuccess = false
+            installErrorMessage = ""
+            var attemptErrorTexts: [String] = []
+            // 🌟 iOS 17.0 ~ 17.3：CoreDeviceProxy 尚不存在，优先恢复已验证可用的 Minimuxer 官方通道
+            let osVer = ProcessInfo.processInfo.operatingSystemVersion
+            let isPre174 = (osVer.majorVersion < 17) || (osVer.majorVersion == 17 && osVer.minorVersion < 4)
+            if !installSuccess && isPre174 && pairing.hasLockdownCredentials && !CellularNetworkChecker.shared.isNoWiFi {
+                do {
+                    NSLog("[AutoSignManager] 正在通过 Minimuxer 本地通道写入桌面《%@》...", app.appName)
+                    try await Task.detached(priority: .userInitiated) {
+                        try await MinimuxerService.shared.installApp(
+                            packageURL: packageToInstall,
+                            bundleID: finalBundleID,
+                            pairingFile: pairing
+                        ) { [weak self] status, p in
+                            Task { @MainActor [weak self] in
+                                self?.statusMessage = status
+                                self?.progress = 0.4 + p * 0.6
+                            }
+                        }
+                    }.value
+                    installSuccess = true
+                } catch {
+                    let miniErr = error.localizedDescription
+                    installErrorMessage = miniErr
+                    attemptErrorTexts.append(miniErr)
+                    NSLog("[AutoSignManager] Minimuxer 写入桌面失败: %@", miniErr)
+                }
+            }
+
+            if !installSuccess && (pairing.hasRemotePairingCredentials || pairing.hasLockdownCredentials) {
+                do {
+                    try await SideRemoteInstallerService.shared.installIPA(
                         packageURL: packageToInstall,
                         bundleID: finalBundleID,
                         pairingFile: pairing
                     ) { [weak self] status, p in
+                        rsdProgress = max(rsdProgress, p)
                         Task { @MainActor [weak self] in
                             self?.statusMessage = status
                             self?.progress = 0.4 + p * 0.6
                         }
                     }
-                }.value
-                installSuccess = true
-            } catch {
-                let miniErr = error.localizedDescription
-                installErrorMessage = miniErr
-                NSLog("[AutoSignManager] Minimuxer 写入桌面失败: %@", miniErr)
-            }
-        }
-
-        if !installSuccess && (pairing.hasRemotePairingCredentials || pairing.hasLockdownCredentials) {
-            do {
-                try await SideRemoteInstallerService.shared.installIPA(
-                    packageURL: packageToInstall,
-                    bundleID: finalBundleID,
-                    pairingFile: pairing
-                ) { [weak self] status, p in
-                    rsdProgress = max(rsdProgress, p)
-                    Task { @MainActor [weak self] in
-                        self?.statusMessage = status
-                        self?.progress = 0.4 + p * 0.6
+                    installSuccess = true
+                } catch {
+                    let rsdErr = (error as? SideRemoteInstallerService.FFIError)?.description ?? error.localizedDescription
+                    installErrorMessage = rsdErr
+                    attemptErrorTexts.append(rsdErr)
+                    if rsdErr.lowercased().contains("invalidhostid"),
+                       pairingFile?.hasRemotePairingCredentials != true {
+                        markPairingCredentialRejected()
                     }
+                    NSLog("[AutoSignManager] IDevice 写入桌面失败: %@", rsdErr)
                 }
-                installSuccess = true
-            } catch {
-                let rsdErr = (error as? SideRemoteInstallerService.FFIError)?.description ?? error.localizedDescription
-                installErrorMessage = rsdErr
-                if rsdErr.lowercased().contains("invalidhostid"),
-                   pairingFile?.hasRemotePairingCredentials != true {
-                    markPairingCredentialRejected()
-                }
-                NSLog("[AutoSignManager] IDevice 写入桌面失败: %@", rsdErr)
             }
+
+            if installAttempt == 0, !installSuccess {
+                let combinedErrorText = attemptErrorTexts.isEmpty
+                    ? installErrorMessage
+                    : attemptErrorTexts.joined(separator: "\n")
+                let autoRes = await attemptAutoThreeAppBypassIfNeeded(
+                    errorText: combinedErrorText,
+                    appName: app.appName,
+                    isFreeAppleIDRoute: signingRoute(for: app) == .appleID
+                )
+                if autoRes.succeeded {
+                    didRunAutoThreeAppBypass = true
+                    progress = 0.40
+                    statusMessage = "正在重试安装《\(app.appName)》到桌面..."
+                    continue
+                }
+                if autoRes.attempted, !autoRes.message.isEmpty {
+                    installErrorMessage += "\n自动突破：\(autoRes.message)"
+                }
+            }
+            break
         }
 
         if installSuccess {
             notePairingAccepted()
             progress = 1.0
             // 到期时间只在安装真正成功后落盘，避免出现“装失败却显示已续签”的假状态
-            if didResignWithFreshProfile, let idx = sideloadedApps.firstIndex(where: { $0.appName == app.appName || $0.bundleID == app.bundleID }) {
+            if didResignWithFreshProfile, let idx = sideloadedApps.firstIndex(where: { $0.bundleID.caseInsensitiveCompare(app.bundleID) == .orderedSame || $0.bundleID.caseInsensitiveCompare(finalBundleID) == .orderedSame }) {
                 sideloadedApps[idx].expirationDate = Date().addingTimeInterval(7 * 86400)
-                // 顺带记录本次实际使用的签名 Team：续签时据此判断能否直接续期描述文件（换 Team 需全量重装）
+                // 顺带记录本次实际使用的签名 Team 与归属账号：续签时据此自动切号并判断能否直接续期描述文件
                 if let effectiveTeamID = currentEffectiveTeamID, sideloadedApps[idx].teamID != effectiveTeamID {
                     sideloadedApps[idx].teamID = effectiveTeamID
+                }
+                if !config.appleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    sideloadedApps[idx].signedAppleID = config.appleID
                 }
                 saveSideloadedApps()
                 recordSigningRoute(.appleID, forBundleID: sideloadedApps[idx].bundleID)
@@ -1176,21 +1408,22 @@ extension AutoSignManager {
                         GnoixContainerManager.shared.invalidateAllContainerSignatures()
                     }
                 }
-                let okMsg = "《\(app.appName)》已重签并覆盖安装，请从后台上滑退出后重新打开以生效。"
+                let okMsg = "《\(app.appName)》已重签并覆盖安装，请从后台上滑退出后重新打开以生效。" + (didRunAutoThreeAppBypass ? "\n\n⚠️ 本次安装已自动执行 3 App 突破；建议重启 Gnoix 以退出进程级沙盒逃逸状态。" : "")
                 statusMessage = okMsg
                 return (true, okMsg)
             } else {
-                let okMsg = "《\(app.appName)》已安装到桌面，请返回主屏幕查看。"
+                let okMsg = "《\(app.appName)》已安装到桌面，请返回主屏幕查看。" + (didRunAutoThreeAppBypass ? "\n\n⚠️ 本次安装已自动执行 3 App 突破；建议重启 Gnoix 以退出进程级沙盒逃逸状态。" : "")
                 statusMessage = okMsg
                 return (true, okMsg)
             }
         } else {
             progress = 0.0
             let failMsg: String
-            if installErrorMessage.lowercased().contains("invalidhostid") {
-                failMsg = installErrorMessage
+            let friendlyErr = formatFreeAppLimitErrorIfNeeded(installErrorMessage)
+            if installErrorMessage.lowercased().contains("invalidhostid") || friendlyErr != installErrorMessage {
+                failMsg = friendlyErr
             } else {
-                failMsg = "写入桌面失败：\(installErrorMessage)\n\n排查建议：\n1. 确认通道：Wi‑Fi/热点下 Lockdown 凭证可免 VPN 直连；仅 RemotePairing 凭证或纯蜂窝请开启 10.7.0.1 回环 VPN（Clash Mi / WireGuard / 内置回环等），且避免第三方代理抢占 VPN 位；\n2. 双协议兜底：若当前仅有 iOS 27 端内配对的 RemotePairing 凭证，可再导入 GnoixPair 导出的 Lockdown 配对文件（同一设备会自动合并，提供免 VPN 直连）；\n3. 确认设备配对文件有效（系统大版本升级、抹除或解除信任后需重新生成）；\n4. 若桌面已有同 Bundle ID 的旧版应用，请先卸载后重试。"
+                failMsg = "写入桌面失败：\(installErrorMessage)\n\n排查建议：\n1. 确认通道：Wi‑Fi/热点下 Lockdown 凭证可免 VPN 直连；仅 RemotePairing 凭证或纯蜂窝请开启 10.7.0.1 本地回环通道或内置回环；\n2. 双协议兜底：若当前仅有 iOS 27 端内配对的 RemotePairing 凭证，可再导入 GnoixPair 导出的 Lockdown 配对文件（同一设备会自动合并，提供免 VPN 直连）；\n3. 确认设备配对文件有效（系统大版本升级、抹除或解除信任后需重新生成）；\n4. 若桌面已有同 Bundle ID 的旧版应用，请先卸载后重试。"
             }
             statusMessage = failMsg
             if showAlertOnFailure {
@@ -1389,9 +1622,23 @@ extension AutoSignManager {
         sideloadedApps.filter { $0.isInactive }
     }
 
-    /// 免费个人证书下，激活新应用前是否需要先休眠 1 个现有活跃 Apple ID 应用以腾出名额（P12 应用不占槽位）
+    /// 将系统 installd 返回的免费 3 应用上限错误翻译为清晰的中文引导。
+    private func formatFreeAppLimitErrorIfNeeded(_ rawError: String) -> String {
+        let lower = rawError.lowercased()
+        let isLimitError = lower.contains("maximum number of apps for free development")
+            || lower.contains("maximumnumberoffreedevelopment")
+            || lower.contains("exceeded the maximum number of apps")
+            || (lower.contains("free") && lower.contains("3") && (lower.contains("limit") || lower.contains("maximum")))
+        guard isLimitError else { return rawError }
+        let pluginHint = GnoixPluginCapabilityRegistry.shared.hasThreeAppBypassProvider
+            ? "自动突破未成功，请前往「容器 → 设置 → 签名与证书 → 3 App 自动突破」检查插件状态/Profile 后重试。"
+            : "请安装并启用「3 App 自动突破」插件，或在设置中开启自动突破后重试；也可长按已安装应用选择「休眠」或「卸载」腾出名额。"
+        return "系统拒绝安装：免费 Apple ID 已达 3 个活跃应用上限。\(pluginHint)\n（原始信息：\(rawError)）"
+    }
+
+    /// 免费个人证书且未解除 3 应用限制时，激活新应用前提示是否先休眠 1 个现有活跃 Apple ID 应用（P12 应用不占槽位）
     public var needsSlotSwapForActivation: Bool {
-        activeAppleIDRoutedAppCount >= 3
+        !isThreeAppLimitBypassed && activeAppleIDRoutedAppCount >= 3 && !isAutoThreeAppBypassAvailable
     }
 
     /// 可被换下休眠的活跃应用（排除本机宿主与不占名额的 P12 应用）
@@ -1570,6 +1817,7 @@ extension AutoSignManager {
     public func requestInstallTargetSelection(forLocalIPA url: URL) {
         self.pendingInstallSigningRoute = nil
         self.pendingInstallDisplayName = nil
+        self.pendingInstallAppleID = nil
         self.pendingInstallLocalIPA = url
         if let meta = try? IPAParserService.shared.inspectIPA(at: url) {
             self.pendingInstallLocalMetadata = meta
@@ -1587,6 +1835,64 @@ extension AutoSignManager {
 
         if ext == "ipa" {
             handleExternalOpenIPA(url: url)
+            return
+        }
+
+        // Gnoix 宿主插件 (.gnoixplugin)：转存并弹窗确认安装
+        if ext == "gnoixplugin" {
+            presentPluginImportConfirmation(for: url)
+            return
+        }
+
+        // VPN 扩展组件 (.gnoixvpnext)：走扩展管理器导入并内嵌
+        if ext == "gnoixvpnext" {
+            NotificationCenter.default.post(name: NSNotification.Name("SwitchToContainerTab"), object: nil)
+            Task { @MainActor in
+                let res = await ProxyVPNExtensionManager.shared.importPackage(from: url)
+                self.alertMessage = res.message
+                self.showingAlert = true
+            }
+            return
+        }
+
+        // 沙盒动态库插件 (.dylib / .deb)：导入到公共沙盒插件库 Documents/SharedTweaks
+        if ext == "dylib" || ext == "deb" {
+            NotificationCenter.default.post(name: NSNotification.Name("SwitchToContainerTab"), object: nil)
+            Task { @MainActor in
+                do {
+                    let imported = try await GnoixContainerManager.shared.importSharedTweak(from: url)
+                    let names = imported.joined(separator: "、")
+                    self.alertMessage = imported.isEmpty
+                        ? "已导入沙盒插件《\(url.lastPathComponent)》至公共插件库。"
+                        : "已导入沙盒插件《\(names)》至公共插件库，前往「容器 → 应用详情 → 沙盒插件」即可启用。"
+                } catch {
+                    self.alertMessage = "导入沙盒插件失败：\(error.localizedDescription)"
+                }
+                self.showingAlert = true
+            }
+            return
+        }
+
+        // .zip 智能识别：包含 manifest.json 按宿主插件处理；包含 GnoixProxyTunnel.appex 按 VPN 扩展处理；否则存入 Inbox
+        if ext == "zip" {
+            Task.detached(priority: .userInitiated) {
+                let detectedKind = Self.detectZipPayloadKind(at: url)
+                await MainActor.run {
+                    switch detectedKind {
+                    case .gnoixPlugin:
+                        self.presentPluginImportConfirmation(for: url)
+                    case .vpnExtension:
+                        NotificationCenter.default.post(name: NSNotification.Name("SwitchToContainerTab"), object: nil)
+                        Task { @MainActor in
+                            let res = await ProxyVPNExtensionManager.shared.importPackage(from: url)
+                            self.alertMessage = res.message
+                            self.showingAlert = true
+                        }
+                    case .generic:
+                        self.saveIncomingFileToInbox(url)
+                    }
+                }
+            }
             return
         }
 
@@ -1637,7 +1943,7 @@ extension AutoSignManager {
             return
         }
 
-        // 兜底：尝试识别是否为无标准后缀的配对文件
+        // 兜底：尝试识别是否为无标准后缀的配对文件；否则安全保存至 Documents/Inbox 并明确提示
         DispatchQueue.global(qos: .userInitiated).async {
             if let data = try? DocumentPickerHelper.readFileDataSafely(from: url),
                let pairing = try? PairingFile.parse(from: data, fileName: url.lastPathComponent),
@@ -1648,8 +1954,139 @@ extension AutoSignManager {
                     self.alertMessage = "已自动识别并导入设备配对文件（UDID: \(pairing.udid)）。"
                     self.showingAlert = true
                 }
+                return
+            }
+            DispatchQueue.main.async {
+                self.saveIncomingFileToInbox(url)
             }
         }
+    }
+
+    private enum IncomingZipKind {
+        case gnoixPlugin
+        case vpnExtension
+        case generic
+    }
+
+    nonisolated private static func detectZipPayloadKind(at url: URL) -> IncomingZipKind {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard let archive = try? Archive(url: url, accessMode: .read) else {
+            return .generic
+        }
+        var hasManifest = false
+        var hasVPNAppex = false
+        for entry in archive {
+            let p = entry.path.replacingOccurrences(of: "\\", with: "/").lowercased()
+            let comps = p.split(separator: "/").map(String.init)
+            if comps.count <= 2 && comps.last == "manifest.json" {
+                hasManifest = true
+            }
+            if comps.contains("gnoixproxytunnel.appex") {
+                hasVPNAppex = true
+            }
+            if hasManifest || hasVPNAppex { break }
+        }
+        if hasManifest { return .gnoixPlugin }
+        if hasVPNAppex { return .vpnExtension }
+        return .generic
+    }
+
+    private func saveIncomingFileToInbox(_ url: URL) {
+        let fm = FileManager.default
+        let fileName = url.lastPathComponent.isEmpty ? "shared-file" : url.lastPathComponent
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let staged = try DocumentPickerHelper.stageFileToSandboxSafely(from: url, subdirectory: "IncomingShare")
+                defer { try? fm.removeItem(at: staged.deletingLastPathComponent()) }
+                guard let docDir = fm.urls(for: .documentDirectory, in: .userDomainMask).first else {
+                    throw NSError(domain: "GnoixShare", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法访问 Documents 目录"])
+                }
+                let inboxDir = docDir.appendingPathComponent("Inbox", isDirectory: true)
+                try fm.createDirectory(at: inboxDir, withIntermediateDirectories: true)
+                let destURL = inboxDir.appendingPathComponent(fileName)
+                try? fm.removeItem(at: destURL)
+                try fm.copyItem(at: staged, to: destURL)
+                DispatchQueue.main.async {
+                    self.alertMessage = "已接收文件《\(fileName)》并保存至「Gnoix/Inbox」。"
+                    self.showingAlert = true
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.alertMessage = "接收文件《\(fileName)》失败：\(error.localizedDescription)"
+                    self.showingAlert = true
+                }
+            }
+        }
+    }
+
+    private func presentPluginImportConfirmation(for url: URL) {
+        let fm = FileManager.default
+        let stageSubdir = "IncomingPlugin-\(UUID().uuidString)"
+        let stageDir = fm.temporaryDirectory.appendingPathComponent(stageSubdir, isDirectory: true)
+        let stagedURL: URL
+        do {
+            stagedURL = try DocumentPickerHelper.stageFileToSandboxSafely(from: url, subdirectory: stageSubdir)
+        } catch {
+            try? fm.removeItem(at: stageDir)
+            alertMessage = "无法读取插件文件：\(error.localizedDescription)"
+            showingAlert = true
+            return
+        }
+
+        let filename = url.lastPathComponent
+        guard let presenter = Self.topMostViewControllerForAlert() else {
+            try? fm.removeItem(at: stageDir)
+            alertMessage = "当前界面无法弹出插件安装确认，请回到 Gnoix 前台后重试。"
+            showingAlert = true
+            return
+        }
+
+        let alert = UIAlertController(
+            title: "安装 Gnoix 插件",
+            message: "是否将 Gnoix 插件「\(filename)」导入到宿主？",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in
+            try? fm.removeItem(at: stageDir)
+        })
+        alert.addAction(UIAlertAction(title: "安装", style: .default) { [weak self] _ in
+            // 解压 + 拷贝 + ZSign 递归重签全量耗时操作放后台线程，避免大插件导入阻塞主线程
+            Task { @MainActor [weak self] in
+                defer { try? fm.removeItem(at: stageDir) }
+                do {
+                    let manifest = try await ModulePluginLoader.shared.installPluginAsync(from: stagedURL)
+                    var msg: String
+                    if ModulePluginLoader.shared.requiresBundleEmbedToLoadPlugins {
+                        msg = "已暂存 Gnoix 插件「\(manifest.name)」(v\(manifest.version))。\n请前往「设置 → Gnoix 插件」点击「内嵌插件并重签安装」以完成加载。"
+                    } else {
+                        _ = ModulePluginLoader.shared.loadAll()
+                        msg = "已安装 Gnoix 插件「\(manifest.name)」(v\(manifest.version))，如需完整刷新界面可重启 Gnoix。"
+                    }
+                    if let notice = ModulePluginLoader.shared.lastInstallResignNotice,
+                       !notice.isEmpty,
+                       !ModulePluginLoader.shared.requiresBundleEmbedToLoadPlugins {
+                        msg += "\n\n" + notice
+                    }
+                    self?.alertMessage = msg
+                    self?.showingAlert = true
+                } catch {
+                    self?.alertMessage = "插件导入失败：\(error.localizedDescription)"
+                    self?.showingAlert = true
+                }
+            }
+        })
+        presenter.present(alert, animated: true)
+    }
+
+    private static func topMostViewControllerForAlert() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let window = scenes.flatMap { $0.windows }.first(where: { $0.isKeyWindow }) ?? scenes.flatMap { $0.windows }.first
+        var top = window?.rootViewController
+        while let presented = top?.presentedViewController {
+            top = presented
+        }
+        return top
     }
 
     /// 处理外部打开的 IPA 文件 (从文件、隔空投送、微信等传入)
@@ -1702,6 +2139,7 @@ extension AutoSignManager {
         )
         self.pendingInstallURLApp = marketApp
         self.pendingInstallSigningRoute = nil
+        self.pendingInstallAppleID = nil
         self.showingURLInstallTargetPicker = true
     }
 
@@ -1718,7 +2156,7 @@ extension AutoSignManager {
             return
         }
 
-        // 0.05 分享扩展「用 Gnoix 打开」：消费扩展写入的共享文件请求并走正常 IPA/文件导入流程
+        // 0.05 分享扩展「用 Gnoix 打开」：兼容文件（IPA/插件/证书/任意文件）与 URL 共享请求
         if scheme == "gnoix" && host == "open-in-gnoix" {
             let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
             let requestID = components?.queryItems?.first(where: { $0.name.lowercased() == "requestid" })?.value
@@ -1730,12 +2168,22 @@ extension AutoSignManager {
             }
             lastHandledHostOpenRequestID = requestID
             lastHandledHostOpenRequestTime = Date()
-            NotificationCenter.default.post(name: NSNotification.Name("SwitchToContainerTab"), object: nil)
-            if let fileURL = GnoixShareBridge.consumeHostOpenFileRequest(requestID: requestID) {
+            switch GnoixShareBridge.consumeHostOpenRequest(requestID: requestID) {
+            case .file(let fileURL):
                 handleExternalOpenFile(url: fileURL)
-            } else {
-                self.alertMessage = "未能读取分享的文件，请重新从分享面板选择「用 Gnoix 打开」，或直接在 Gnoix 内选择 IPA 导入。"
-                self.showingAlert = true
+            case .url(let sharedURL):
+                let s = sharedURL.scheme?.lowercased() ?? ""
+                if s == "gnoix" {
+                    handleURLScheme(url: sharedURL)
+                } else if (s == "http" || s == "https"), sharedURL.path.lowercased().hasSuffix(".ipa") {
+                    NotificationCenter.default.post(name: NSNotification.Name("SwitchToContainerTab"), object: nil)
+                    prepareInstallFromURL(sharedURL.absoluteString)
+                } else {
+                    self.alertMessage = "已收到分享链接：\n\(sharedURL.absoluteString)"
+                    self.showingAlert = true
+                }
+            case .none:
+                break
             }
             return
         }
@@ -1796,10 +2244,10 @@ extension AutoSignManager {
         guard let action = ShortcutsRouteHandler.shared.parse(url: url) else { return }
 
         switch action {
-        case .renew(let force):
+        case .renew(let force, let phase):
             Task {
-                let res = await performRenew(force: force)
-                if !res.success {
+                let res = await renewAllManagedAppsInBackground(phase: phase, isManual: false, manualForce: force)
+                if !res.success && !config.sendNotificationOnComplete {
                     ShortcutsRouteHandler.shared.sendLocalNotification(
                         title: "Gnoix 自动续签提示",
                         body: res.message
@@ -1821,21 +2269,7 @@ extension AutoSignManager {
 
     private func handleWidgetURLScheme(path: String) {
         let normalized = path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
-        let provider = ModuleRegistry.shared.nowPlaying as? GnoixMusicWidgetProviding
-
-        if normalized.hasPrefix("music") {
-            if normalized.contains("toggle") {
-                provider?.widgetTogglePlayPause()
-            } else if normalized.contains("next") {
-                provider?.widgetPlayNext()
-            } else if normalized.contains("previous") {
-                provider?.widgetPlayPrevious()
-            } else {
-                NotificationCenter.default.post(name: NSNotification.Name("SwitchToMusicTab"), object: nil)
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                GnoixWidgetSnapshotPublisher.shared.publish(forceReload: true)
-            }
+        if GnoixWidgetSnapshotPublisher.shared.handleWidgetMusicURL(path: normalized) {
             return
         }
 
@@ -1878,32 +2312,354 @@ extension AutoSignManager {
 
     // MARK: - LiveContainer 免 JIT 证书导入联动
 
+    /// 供外部 LiveContainer 同步或手动导出 P12 使用的可选证书来源描述
+    public struct ExternalCertOption: Identifiable, Equatable {
+        public enum Source: Equatable {
+            case appleAccount(email: String)
+            case customCertificate
+            case hostLocalSlot
+        }
+
+        public let id: String
+        public let source: Source
+        public let title: String
+        public let teamID: String?
+        public let teamName: String?
+        public let certName: String?
+        public let isLiveContainerOwner: Bool
+        public let isHostTeam: Bool
+        public let hasLocalCache: Bool
+    }
+
+    /// 识别已登记的外部 LiveContainer 所对应的归属账号与 Team ID（优先活跃实例）
+    public func externalLiveContainerOwnerInfo() -> (emails: Set<String>, teamIDs: Set<String>, preferredEmail: String?) {
+        let lcApps = sideloadedApps.filter { app in
+            !app.isHostApp && (
+                app.bundleID.lowercased().contains("livecontainer")
+                    || app.appName.lowercased().contains("livecontainer")
+            )
+        }
+        // 优先活跃应用，再兜底休眠应用
+        let ordered = lcApps.filter { !$0.isInactive } + lcApps.filter { $0.isInactive }
+        var emails = Set<String>()
+        var teamIDs = Set<String>()
+        var preferredEmail: String? = nil
+
+        for app in ordered {
+            let owner = resolveRenewalOwner(for: app)
+            let resolvedEmail = owner.email?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let signedEmail = app.signedAppleID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let email = (resolvedEmail?.isEmpty == false ? resolvedEmail : signedEmail), !email.isEmpty {
+                emails.insert(email.lowercased())
+                if preferredEmail == nil {
+                    preferredEmail = email
+                }
+            }
+            if let team = (owner.expectedTeamID ?? authoritativeTeamID(for: app))?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !team.isEmpty {
+                teamIDs.insert(team.uppercased())
+            }
+        }
+        return (emails, teamIDs, preferredEmail)
+    }
+
+    /// 汇总当前可用于同步到外部 LiveContainer / 导出的全部账号与证书选项（按 LC 归属 → 当前选中 → 已缓存 排序）
+    public func availableExternalCertOptions() -> [ExternalCertOption] {
+        let summaries = AppleAccountStore.shared.allSummaries()
+        let lcOwners = externalLiveContainerOwnerInfo()
+        let hostTeamID = GnoixContainerManager.getHostProvisioningProfileDetails().teamId?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+
+        var hostSlotTeam: String? = nil
+        var hostSlotName: String? = nil
+        var hasHostSlotData = false
+        if let mainP12 = UserDefaults.standard.data(forKey: "LCCertificateData"),
+           mainP12.count >= 500 && mainP12.first == 0x30 {
+            hasHostSlotData = true
+            let kcPass = GnoixContainerManager.loadJITLessCertificatePassword()
+            let pass = kcPass.isEmpty ? (UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? "") : kcPass
+            let info = GnoixContainerManager.getP12CertificateInfo(p12Data: mainP12, password: pass)
+            hostSlotTeam = info.teamId?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            hostSlotName = info.certName
+        }
+
+        let activeDisplayEmail = displayedActiveAppleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let fallbackActiveEmail = config.appleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        var options: [ExternalCertOption] = []
+        var representedEmails = Set<String>()
+        var representedTeams = Set<String>()
+
+        func appendAppleOption(email: String, fallbackTeamID: String?, fallbackTeamName: String?) {
+            let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lowerEmail = trimmedEmail.lowercased()
+            guard !lowerEmail.isEmpty, representedEmails.insert(lowerEmail).inserted else { return }
+
+            let cached = AppleAccountStore.shared.cachedP12(forEmail: trimmedEmail)
+            let p12Info = cached.map { GnoixContainerManager.getP12CertificateInfo(p12Data: $0.p12Data, password: $0.password) }
+            let rawTeam = (p12Info?.teamId ?? cached?.teamID ?? fallbackTeamID)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let teamID = (rawTeam?.isEmpty == false) ? rawTeam!.uppercased() : nil
+            let teamMatchesHostSlot = (teamID != nil && hostSlotTeam != nil && teamID == hostSlotTeam)
+                || (teamID == nil && summaries.count <= 1 && hasHostSlotData && fallbackTeamID == nil)
+            let certName = p12Info?.certName ?? (teamMatchesHostSlot ? hostSlotName : nil)
+            let hasLocalCache = (cached != nil) || teamMatchesHostSlot
+            let isLCOwner = lcOwners.emails.contains(lowerEmail)
+                || (teamID.map { lcOwners.teamIDs.contains($0) } ?? false)
+            let isHostTeam = (teamID != nil && hostTeamID != nil && !hostTeamID!.isEmpty && teamID == hostTeamID)
+
+            if let teamID {
+                representedTeams.insert(teamID)
+            }
+            options.append(ExternalCertOption(
+                id: "apple:\(lowerEmail)",
+                source: .appleAccount(email: trimmedEmail),
+                title: trimmedEmail,
+                teamID: teamID,
+                teamName: fallbackTeamName,
+                certName: certName,
+                isLiveContainerOwner: isLCOwner,
+                isHostTeam: isHostTeam,
+                hasLocalCache: hasLocalCache
+            ))
+        }
+
+        for summary in summaries {
+            appendAppleOption(email: summary.email, fallbackTeamID: summary.teamID, fallbackTeamName: summary.teamName)
+        }
+        if isLoggedInApple && !config.appleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let curTeam = rememberedTeamIDForCurrentAccount ?? certInfo.teamID
+            let curTeamName = (curTeam != nil && curTeam == certInfo.teamID) ? certInfo.teamName : nil
+            appendAppleOption(email: config.appleID, fallbackTeamID: curTeam, fallbackTeamName: curTeamName)
+        }
+
+        if let creds = SigningEngine.shared.getActiveCustomSigningCredentialsData(),
+           creds.p12Data.count >= 500 && creds.p12Data.first == 0x30 {
+            let info = GnoixContainerManager.getP12CertificateInfo(p12Data: creds.p12Data, password: creds.password)
+            let customTeam = info.teamId?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            if let customTeam, !customTeam.isEmpty {
+                representedTeams.insert(customTeam)
+            }
+            options.append(ExternalCertOption(
+                id: "custom:active",
+                source: .customCertificate,
+                title: "独立导入 P12 证书",
+                teamID: customTeam,
+                teamName: nil,
+                certName: info.certName,
+                isLiveContainerOwner: customTeam.map { lcOwners.teamIDs.contains($0) } ?? false,
+                isHostTeam: (customTeam != nil && hostTeamID != nil && !hostTeamID!.isEmpty && customTeam == hostTeamID),
+                hasLocalCache: true
+            ))
+        }
+
+        if hasHostSlotData {
+            let alreadyRepresented = (hostSlotTeam.map { representedTeams.contains($0) } ?? false)
+            if !alreadyRepresented {
+                options.append(ExternalCertOption(
+                    id: "host:local_slot",
+                    source: .hostLocalSlot,
+                    title: "宿主本地免 JIT 证书",
+                    teamID: hostSlotTeam,
+                    teamName: nil,
+                    certName: hostSlotName,
+                    isLiveContainerOwner: hostSlotTeam.map { lcOwners.teamIDs.contains($0) } ?? false,
+                    isHostTeam: true,
+                    hasLocalCache: true
+                ))
+            }
+        }
+
+        // 稳定排序：外部 LC 归属账号 → 当前页面选中账号 → 已本地缓存 → 保持原顺序
+        return options.enumerated().sorted { lhs, rhs in
+            let l = lhs.element
+            let r = rhs.element
+            if l.isLiveContainerOwner != r.isLiveContainerOwner {
+                return l.isLiveContainerOwner
+            }
+            let lIsActive: Bool = {
+                guard case .appleAccount(let e) = l.source else { return false }
+                let lower = e.lowercased()
+                return lower == activeDisplayEmail || lower == fallbackActiveEmail
+            }()
+            let rIsActive: Bool = {
+                guard case .appleAccount(let e) = r.source else { return false }
+                let lower = e.lowercased()
+                return lower == activeDisplayEmail || lower == fallbackActiveEmail
+            }()
+            if lIsActive != rIsActive {
+                return lIsActive
+            }
+            if l.hasLocalCache != r.hasLocalCache {
+                return l.hasLocalCache
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
+    /// 严格按目标账号 / 证书来源解析对应的 P12（多账号下绝不误回落宿主 LCCertificateData）
+    public func resolveP12ForExternalSync(
+        option: ExternalCertOption? = nil
+    ) async throws -> (p12Data: Data, password: String, teamID: String?, certName: String?) {
+        let effectiveOption = option ?? availableExternalCertOptions().first
+
+        func finalize(_ data: Data, _ password: String) -> (p12Data: Data, password: String, teamID: String?, certName: String?) {
+            let info = GnoixContainerManager.getP12CertificateInfo(p12Data: data, password: password)
+            return (data, password, info.teamId?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(), info.certName)
+        }
+
+        func readHostLocalSlot() -> (p12Data: Data, password: String, teamID: String?)? {
+            guard let cached = UserDefaults.standard.data(forKey: "LCCertificateData"),
+                  cached.count >= 500 && cached.first == 0x30 else {
+                return nil
+            }
+            let kcPass = GnoixContainerManager.loadJITLessCertificatePassword()
+            let pass = kcPass.isEmpty ? (UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? "") : kcPass
+            // 密码槽完全缺失时返回空密码只会产出无法导入的凭据，直接视为主槽不可用
+            guard !pass.isEmpty else { return nil }
+            let info = GnoixContainerManager.getP12CertificateInfo(p12Data: cached, password: pass)
+            return (cached, pass, info.teamId?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())
+        }
+
+        switch effectiveOption?.source {
+        case .appleAccount(let email):
+            // a) 优先命中该账号专属 Vault 缓存 P12（已过期则跳过，继续走宿主主槽/云端流程）
+            if let cached = AppleAccountStore.shared.cachedP12(forEmail: email) {
+                let expired = ZSignBridge.getCertExpirationDate(fromP12Data: cached.p12Data, password: cached.password)
+                    .map { $0 < Date() } ?? false
+                if !expired {
+                    return finalize(cached.p12Data, cached.password)
+                }
+            }
+
+            // b) 仅当宿主 LCCertificateData 的 Team ID 严格匹配目标账号（或单账号无 Team 历史态）时才允许复用
+            let expectedTeamID = (effectiveOption?.teamID ?? AppleAccountStore.shared.record(forEmail: email)?.lastTeamID)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let isSingleAccountLegacy = (expectedTeamID?.isEmpty ?? true) && AppleAccountStore.shared.allSummaries().count <= 1
+            if let hostSlot = readHostLocalSlot() {
+                let teamMatches: Bool = {
+                    if let expected = expectedTeamID, !expected.isEmpty {
+                        guard let slotTeam = hostSlot.teamID, !slotTeam.isEmpty else { return false }
+                        return slotTeam.caseInsensitiveCompare(expected) == .orderedSame
+                    }
+                    return isSingleAccountLegacy
+                }()
+                if teamMatches {
+                    return finalize(hostSlot.p12Data, hostSlot.password)
+                }
+            }
+
+            // c) 在不改变当前 UI 选中账号的前提下，临时切号向 Apple 拉取该账号对应 Team 的开发证书
+            // 切号失败必须中止：否则后续请求会沿用当前活跃账号的会话，跨账号申请证书烧配额或返回错误账号的证书
+            guard let snapshot = beginScopedAppleAccount(email: email) else {
+                throw NSError(
+                    domain: "GnoixExport",
+                    code: 409,
+                    userInfo: [NSLocalizedDescriptionKey: "无法切换至账号 \(email) 的签名会话，已中止证书导出。\n\n请确认该账号已在本机登录且未被移除，重新登录后再试。"]
+                )
+            }
+            defer { restoreScopedAccountSnapshot(snapshot) }
+            // forceRefresh：调用方已在上方完成 Vault 缓存与宿主主槽的严格校验，此处必须跳过服务内部
+            // 基于「当前账号记忆 Team」的免刷新快路径，防止其绕过 expectedTeamID 返回其他 Team 的证书
+            let (p12Data, p12Password, _) = try await AppleAuthService.shared.fetchOrCreateDevelopmentCertificateP12(
+                password: GnoixContainerManager.getOrCreateRandomJITLessPassword(),
+                anisetteServerURL: self.config.anisetteServerURL,
+                forceRefresh: true,
+                expectedTeamID: (expectedTeamID?.isEmpty == false) ? expectedTeamID : nil
+            )
+            return finalize(p12Data, p12Password)
+
+        case .customCertificate:
+            guard let creds = SigningEngine.shared.getActiveCustomSigningCredentialsData(),
+                  creds.p12Data.count >= 500 else {
+                throw NSError(domain: "GnoixExport", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到已导入的独立 P12 证书，请先在「签名与证书」中重新导入。"])
+            }
+            return finalize(creds.p12Data, creds.password)
+
+        case .hostLocalSlot, .none:
+            if let hostSlot = readHostLocalSlot() {
+                return finalize(hostSlot.p12Data, hostSlot.password)
+            }
+            if let (kcData, kcPass) = GnoixContainerManager.searchKeychainForSigningCertificate(),
+               kcData.count >= 500 {
+                return finalize(kcData, kcPass)
+            }
+            if let creds = SigningEngine.shared.getActiveCustomSigningCredentialsData(),
+               creds.p12Data.count >= 500 {
+                return finalize(creds.p12Data, creds.password)
+            }
+            let targetAppleID = config.appleID.isEmpty ? (SigningBackendRegistry.shared.current.getSavedAppleID() ?? "") : config.appleID
+            if !targetAppleID.isEmpty {
+                let res = try await SigningBackendRegistry.shared.current.exportCertificateConfig(appleID: targetAppleID)
+                if let decoded = Data(base64Encoded: res.certBase64), decoded.count >= 500 {
+                    return finalize(decoded, res.password)
+                }
+            }
+            throw NSError(domain: "GnoixExport", code: 404, userInfo: [NSLocalizedDescriptionKey: "本地未检测到可用的免 JIT 证书。\n\n请前往「容器 → 设置」登录 Apple ID，或导入独立 P12 证书后再试。"])
+        }
+    }
+
     func handleCertificateExportScheme(url: URL) {
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let queryItems = components?.queryItems?.reduce(into: [String: String]()) { $0[$1.name.lowercased()] = $1.value } ?? [:]
 
         let callbackTemplate = (queryItems["callback"] ?? queryItems["callback_template"])?.removingPercentEncoding ?? ""
-        let targetAppleID = config.appleID.isEmpty ? (SigningBackendRegistry.shared.current.getSavedAppleID() ?? "") : config.appleID
+        let explicitAppleID = queryItems["apple_id"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetAppleID: String = {
+            if let explicitAppleID, !explicitAppleID.isEmpty {
+                return explicitAppleID
+            }
+            if let preferredLC = externalLiveContainerOwnerInfo().preferredEmail, !preferredLC.isEmpty {
+                return preferredLC
+            }
+            return config.appleID.isEmpty ? (SigningBackendRegistry.shared.current.getSavedAppleID() ?? "") : config.appleID
+        }()
 
-        NSLog("[AutoSignManager] 收到 LiveContainer 证书导出请求，回调模板: %@", callbackTemplate)
+        NSLog("[AutoSignManager] 收到 LiveContainer 证书导出请求，目标账号: %@，回调模板: %@", targetAppleID, callbackTemplate)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
             self.presentModernModalTopmost(.exportCertificate(callbackTemplate: callbackTemplate, appleID: targetAppleID))
         }
     }
 
-    /// 将高质感现代化居中模态卡片呈现在当前最顶层 ViewController 之上
+    /// 将高质感现代化居中模态卡片呈现在当前最顶层 ViewController 之上（带转场就绪重试，避免在 dismiss 动画中被系统静默忽略）
     @MainActor
     public func presentModernModalTopmost(_ modal: CustomModalType) {
+        // 成功类提示统一改为顶部气泡通知，自动消失，无需手动确认
+        if case .alert(let title, let message, true) = modal {
+            GnoixToastCenter.shared.showSuccess(message, title: title)
+            return
+        }
+        presentModernModalTopmost(modal, attempt: 0)
+    }
+
+    @MainActor
+    private func presentModernModalTopmost(_ modal: CustomModalType, attempt: Int) {
         guard let windowScene = UIApplication.shared.connectedScenes.first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene
                 ?? UIApplication.shared.connectedScenes.first as? UIWindowScene,
               let rootVC = windowScene.windows.first(where: { $0.isKeyWindow })?.rootViewController else {
+            NSLog("[AutoSignManager] ⚠️ presentModernModalTopmost 放弃：未找到前台窗口或根控制器")
             return
         }
 
         var topVC = rootVC
         while let presented = topVC.presentedViewController {
             topVC = presented
+        }
+        // 刚关闭设置页等场景下最顶层 VC 可能仍在 dismiss 转场中（此时 present 会被系统静默忽略）：
+        // 沿 presenting 链回到已就绪的父级，若父级仍在展示被关闭的子 VC 或自身处于转场/未挂载窗口，则短延迟重试
+        while topVC.isBeingDismissed, let parent = topVC.presentingViewController {
+            topVC = parent
+        }
+        if topVC.isBeingDismissed || topVC.isBeingPresented || topVC.view.window == nil || topVC.presentedViewController != nil {
+            guard attempt < 10 else {
+                NSLog("[AutoSignManager] ⚠️ presentModernModalTopmost 放弃：顶层 VC 持续处于转场中 (attempt=%d)", attempt)
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                self?.presentModernModalTopmost(modal, attempt: attempt + 1)
+            }
+            return
         }
 
         struct TopModalWrapper: View {
@@ -1946,67 +2702,37 @@ extension AutoSignManager {
         while let presented = vc?.presentedViewController {
             vc = presented
         }
+        while let current = vc, current.isBeingDismissed, let parent = current.presentingViewController {
+            vc = parent
+        }
         return vc
     }
 
-    /// 一键直接向 LiveContainer 同步签名证书（免 JIT 模式专用，纯本地离线优先，零网络 Anisette 依赖）
+    /// 一键直接向 LiveContainer 同步签名证书（多账号时弹窗明确选择账号与 Team，绝不覆写宿主免 JIT 主槽）
     @MainActor
-    public func syncCertificateToLiveContainer() {
+    public func syncCertificateToLiveContainer(option: ExternalCertOption? = nil) {
+        if option == nil {
+            let options = availableExternalCertOptions()
+            if options.count > 1 {
+                let preselectedID: String = {
+                    if let preferred = options.first {
+                        return preferred.title
+                    }
+                    return config.appleID
+                }()
+                self.presentModernModalTopmost(.exportCertificate(callbackTemplate: "", appleID: preselectedID))
+                return
+            }
+        }
+
         Task {
             do {
-                var p12Data: Data? = nil
-                var password = ""
-                var loadedFromLocalJITLessCache = false
+                let resolved = try await resolveP12ForExternalSync(option: option)
+                let validP12Data = resolved.p12Data
+                let password = resolved.password
 
-                // 1. 优先从本地沙盒持久化数据读取，密码优先取 Keychain 主存储
-                if let cached = UserDefaults.standard.data(forKey: "LCCertificateData"),
-                   cached.count >= 500 && cached.first == 0x30 {
-                    p12Data = cached
-                    loadedFromLocalJITLessCache = true
-                    let keychainPass = GnoixContainerManager.loadJITLessCertificatePassword()
-                    password = keychainPass.isEmpty ? (UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? "") : keychainPass
-                }
-
-                // 第 3 批 hotd0g：已停写并删除 Documents/cert.p12 与 pass.txt 明文双文件轨，不再兼容读取存量。
-
-                // 3. 优先从系统 Keychain 检索
-                if p12Data == nil, let (kcData, kcPass) = GnoixContainerManager.searchKeychainForSigningCertificate() {
-                    p12Data = kcData
-                    password = kcPass
-                }
-
-                // 4. 优先从自签证书库检索（Vault 内存凭证，不再落盘 CustomCerts 明文）
-                if p12Data == nil, let credsData = SigningEngine.shared.getActiveCustomSigningCredentialsData() {
-                    p12Data = credsData.p12Data
-                    password = credsData.password
-                }
-
-                // 5. 本地无证书但登录了 Apple ID 时，尝试读取本地 session 导出的配置
-                if p12Data == nil {
-                    let targetAppleID = config.appleID.isEmpty ? (SigningBackendRegistry.shared.current.getSavedAppleID() ?? "") : config.appleID
-                    if !targetAppleID.isEmpty, let res = try? await SigningBackendRegistry.shared.current.exportCertificateConfig(appleID: targetAppleID) {
-                        p12Data = Data(base64Encoded: res.certBase64)
-                        password = res.password
-                    }
-                }
-
-                guard let validP12Data = p12Data, validP12Data.count >= 500 else {
-                    self.presentModernModalTopmost(.alert(
-                        title: "未找到免 JIT 证书",
-                        message: "本地未检测到可用的免 JIT 证书。\n\n请前往「容器 → 设置」登录 Apple ID，或导入独立 P12 证书后再试。",
-                        isSuccess: false
-                    ))
-                    return
-                }
-
-                // 确保内置与外部容器环境同时拥有最新证书（绝不用空密码覆写 Keychain 既有真实密码）
-                if password.isEmpty && loadedFromLocalJITLessCache {
-                    let existingKeychainPass = GnoixContainerManager.loadJITLessCertificatePassword()
-                    if !existingKeychainPass.isEmpty {
-                        password = existingKeychainPass
-                    }
-                }
-                GnoixContainerManager.shared.saveJITLessCertificate(p12Data: validP12Data, password: password)
+                // 仅当证书属于当前宿主 Team 时才写入宿主沙盒免 JIT 主槽，避免多账号同步破坏宿主免 JIT
+                syncJITLessCertIfHostTeam(p12Data: validP12Data, password: password, invalidateContainers: false)
 
                 let certBase64 = validP12Data.base64EncodedString()
                 var allowedChars = CharacterSet.urlQueryAllowed
@@ -2024,7 +2750,10 @@ extension AutoSignManager {
                 UIApplication.shared.open(lcURL, options: [:]) { success in
                     if !success {
                         // 如果无法直接唤起 LiveContainer，自动降级唤起系统分享面板供手动导入
-                        self.exportCertificateAndShare()
+                        self.exportCertificateAndShare(
+                            option: option,
+                            preResolved: (validP12Data, password, resolved.teamID)
+                        )
                     }
                 }
             } catch {
@@ -2035,7 +2764,10 @@ extension AutoSignManager {
 
     /// 手动导出 ALTCertificate.p12 并唤起系统分享面板 (供 LiveContainer 文件手动导入)
     @MainActor
-    public func exportCertificateAndShare() {
+    public func exportCertificateAndShare(
+        option: ExternalCertOption? = nil,
+        preResolved: (p12Data: Data, password: String, teamID: String?)? = nil
+    ) {
         self.isProcessing = true
         self.statusMessage = "正在打包提取免 JIT 证书 (P12)...\n请稍候..."
 
@@ -2046,44 +2778,39 @@ extension AutoSignManager {
                 }
             }
             do {
-                let p12URL: URL
+                let p12Data: Data
                 let password: String
+                let teamID: String?
 
-                if let cached = UserDefaults.standard.data(forKey: "LCCertificateData"),
-                   cached.count >= 500 && cached.first == 0x30 {
-                    let pass = GnoixContainerManager.loadJITLessCertificatePassword().isEmpty
-                        ? (UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? "")
-                        : GnoixContainerManager.loadJITLessCertificatePassword()
-                    let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("ALTCertificate.p12")
-                    try cached.write(to: tempURL)
-                    p12URL = tempURL
-                    password = pass
+                if let preResolved {
+                    p12Data = preResolved.p12Data
+                    password = preResolved.password
+                    teamID = preResolved.teamID
                 } else {
-                    let targetAppleID = config.appleID.isEmpty ? (SigningBackendRegistry.shared.current.getSavedAppleID() ?? "") : config.appleID
-                    do {
-                        (p12URL, password) = try await SigningBackendRegistry.shared.current.exportP12File(appleID: targetAppleID)
-                    } catch {
-                        NSLog("[AutoSignManager] SideSigner 导出失败，尝试备用 AppleAuthService: %@", error.localizedDescription)
-                        let randomPass = GnoixContainerManager.getOrCreateRandomJITLessPassword()
-                        let (_, pass, resURL) = try await AppleAuthService.shared.fetchOrCreateDevelopmentCertificateP12(password: randomPass, anisetteServerURL: self.config.anisetteServerURL)
-                        p12URL = resURL
-                        password = pass
-                    }
+                    let resolved = try await resolveP12ForExternalSync(option: option)
+                    p12Data = resolved.p12Data
+                    password = resolved.password
+                    teamID = resolved.teamID
                 }
+
+                let p12URL = FileManager.default.temporaryDirectory.appendingPathComponent("ALTCertificate.p12")
+                try p12Data.write(to: p12URL, options: .atomic)
 
                 // 1. 自动将密码复制到系统剪切板，彻底防止用户保存后找不到密码
                 await MainActor.run {
                     UIPasteboard.general.string = password
                 }
 
-                // 2. 在临时目录下同时生成包含密码的文本凭据文件
-                let passFileName = password.isEmpty ? "ALTCertificate_无密码.txt" : "ALTCertificate_密码_\(password).txt"
+                // 2. 在临时目录下同时生成包含密码与团队 ID 的文本凭据文件
+                // 密码写进文件名会随「存储到文件」/分享进 iCloud 备份，改为固定文件名（密码只写在凭据文本内）
+                let passFileName = password.isEmpty ? "ALTCertificate_无密码.txt" : "ALTCertificate_密码.txt"
                 let passURL = FileManager.default.temporaryDirectory.appendingPathComponent(passFileName)
                 let passContent = """
                 ==========================================
                 Gnoix 沙盒容器免 JIT 证书凭据
                 ==========================================
                 证书文件: ALTCertificate.p12
+                团队 ID: \(teamID ?? "未知")
                 证书密码: \(password)
                 导出时间: \(Date())
 
@@ -2195,10 +2922,10 @@ extension AutoSignManager {
             let ip = utunInfo.ipAddress ?? ""
             if !ip.hasPrefix("10.7.") {
                 // 检测到非 10.7 专用回环的第三方代理 VPN (如小火箭、Clash、Surge、Loon 等)
-                warning = "检测到第三方 VPN 正在运行（\(utunInfo.interfaceName ?? "utun") / \(ip)），可能会抢占 10.7.0.1 回环通道；若安装失败，请先关闭代理或切换为回环 VPN（Clash Mi / WireGuard）。"
+                warning = "检测到 VPN 隧道正在运行（\(utunInfo.interfaceName ?? "utun") / \(ip)），如安装失败请确认当前通道支持 10.7.0.1 回环，或切换至本地回环通道。"
             }
         } else if CellularNetworkChecker.shared.isNoWiFi && !LoopbackVPNManager.shared.is10_7_LoopbackActive {
-            warning = "当前处于蜂窝网络且未开启 10.7.0.1 回环 VPN，若隧道连接失败，请开启回环 VPN（Clash Mi / WireGuard）或连接 Wi-Fi / 热点后重试。"
+            warning = "当前处于蜂窝网络且未开启 10.7.0.1 本地回环通道，若隧道连接失败，请开启回环通道或连接 Wi-Fi / 热点后重试。"
         }
 
         return InstallPreflightCheckResult(

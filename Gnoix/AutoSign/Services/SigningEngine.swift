@@ -24,6 +24,9 @@ public final class SigningEngine {
     private var cachedHostCertInfoLoaded = false
     private var cachedHostCertInfo: AppleCertInfo?
     private var cachedHostCertInfoTimestamp: Date = .distantPast
+    private var cachedHostCertRefreshInFlight = false
+    private var cachedAppTeamIDLoaded = false
+    private var cachedAppTeamID: String?
     
     private init() {}
 
@@ -31,6 +34,8 @@ public final class SigningEngine {
         cachedHostCertInfoLoaded = false
         cachedHostCertInfo = nil
         cachedHostCertInfoTimestamp = .distantPast
+        cachedAppTeamIDLoaded = false
+        cachedAppTeamID = nil
     }
 
     private func invalidateCustomCertCachesLocked() {
@@ -544,11 +549,33 @@ public final class SigningEngine {
     /// 仅读取宿主自身内置或已通过 misagent 续签生效的描述文件信息（忽略用户额外导入的第三方 P12 证书）
     public func inspectHostEmbeddedCertificate() -> AppleCertInfo? {
         cacheLock.lock()
-        if cachedHostCertInfoLoaded,
-           Date().timeIntervalSince(cachedHostCertInfoTimestamp) < 5.0 {
+        let now = Date()
+        if cachedHostCertInfoLoaded {
             let cached = cachedHostCertInfo
-            cacheLock.unlock()
-            return cached
+            let isFresh = now.timeIntervalSince(cachedHostCertInfoTimestamp) < 60.0
+            if isFresh {
+                cacheLock.unlock()
+                return cached
+            }
+            // 主线程命中过期缓存时立即返回旧值并在后台异步刷新，避免切换设置页签时同步读盘解析 CMS
+            if Thread.isMainThread {
+                let shouldSchedule = !cachedHostCertRefreshInFlight
+                if shouldSchedule { cachedHostCertRefreshInFlight = true }
+                cacheLock.unlock()
+                if shouldSchedule {
+                    DispatchQueue.global(qos: .utility).async { [weak self] in
+                        guard let self else { return }
+                        let refreshed = self.loadHostEmbeddedCertificateInfo()
+                        self.cacheLock.lock()
+                        self.cachedHostCertInfoLoaded = true
+                        self.cachedHostCertInfo = refreshed
+                        self.cachedHostCertInfoTimestamp = Date()
+                        self.cachedHostCertRefreshInFlight = false
+                        self.cacheLock.unlock()
+                    }
+                }
+                return cached
+            }
         }
         cacheLock.unlock()
         let result = loadHostEmbeddedCertificateInfo()
@@ -556,6 +583,7 @@ public final class SigningEngine {
         cachedHostCertInfoLoaded = true
         cachedHostCertInfo = result
         cachedHostCertInfoTimestamp = Date()
+        cachedHostCertRefreshInFlight = false
         cacheLock.unlock()
         return result
     }
@@ -724,6 +752,15 @@ public final class SigningEngine {
     
     /// 从当前宿主 App 的 mobileprovision 中直接提取真实的 Apple 开发者 Team ID (如 VX8N6X9T3K)
     public func getCurrentAppTeamIdentifier() -> String? {
+        cacheLock.lock()
+        if cachedAppTeamIDLoaded {
+            let cached = cachedAppTeamID
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
+        var resolved: String? = nil
         let possibleURLs = [
             Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
             Bundle.main.bundleURL.appendingPathComponent("embedded.mobileprovision")
@@ -736,10 +773,15 @@ public final class SigningEngine {
                let plist = (try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil)) as? [String: Any],
                let teamIDs = plist["TeamIdentifier"] as? [String],
                let firstID = teamIDs.first, !firstID.isEmpty {
-                return firstID
+                resolved = firstID
+                break
             }
         }
-        return nil
+        cacheLock.lock()
+        cachedAppTeamIDLoaded = true
+        cachedAppTeamID = resolved
+        cacheLock.unlock()
+        return resolved
     }
     
     /// 从 .mobileprovision 二进制数据中解码 plist 并提取证书与团队信息
@@ -842,6 +884,8 @@ public final class SigningEngine {
         public let bundleIDPattern: String
         public let isWildcard: Bool
         public let hasVPN: Bool
+        public let appDisplayName: String
+        public let certSHA1s: [String]
     }
 
     nonisolated public static func parseProvisionMetadata(from data: Data) -> ProvisionProfileMetadata? {
@@ -862,12 +906,23 @@ public final class SigningEngine {
         let teamID = ((plist["TeamIdentifier"] as? [String])?.first ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let expirationDate = plist["ExpirationDate"] as? Date
+        var rawAppName = (plist["AppIDName"] as? String) ?? (plist["Name"] as? String) ?? ""
+        rawAppName = rawAppName.replacingOccurrences(of: "iOS Team Provisioning Profile: ", with: "")
+        if rawAppName.hasPrefix("XC ") {
+            rawAppName = String(rawAppName.dropFirst(3))
+        }
+        rawAppName = rawAppName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let certSHA1s: [String] = (plist["DeveloperCertificates"] as? [Data] ?? []).map { certData in
+            Insecure.SHA1.hash(data: certData).map { String(format: "%02x", $0) }.joined().lowercased()
+        }
         return ProvisionProfileMetadata(
             teamID: teamID,
             expirationDate: expirationDate,
             bundleIDPattern: bundleIDPattern,
             isWildcard: bundleIDPattern.contains("*"),
-            hasVPN: entitlementsHaveVPNPermission(entitlements)
+            hasVPN: entitlementsHaveVPNPermission(entitlements),
+            appDisplayName: rawAppName.isEmpty ? bundleIDPattern : rawAppName,
+            certSHA1s: certSHA1s
         )
     }
 

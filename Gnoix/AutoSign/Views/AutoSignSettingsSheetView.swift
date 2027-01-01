@@ -96,6 +96,7 @@ enum ContainerSettingsTab: String, CaseIterable, Identifiable {
 enum ContainerSettingsSubSheet: Identifiable {
     case setupWizard
     case appleLogin
+    case appleAccounts
     case editUDID
     case editAnisette
     case importCustomCert
@@ -110,6 +111,7 @@ enum ContainerSettingsSubSheet: Identifiable {
         switch self {
         case .setupWizard: return "setupWizard"
         case .appleLogin: return "appleLogin"
+        case .appleAccounts: return "appleAccounts"
         case .editUDID: return "editUDID"
         case .editAnisette: return "editAnisette"
         case .importCustomCert: return "importCustomCert"
@@ -132,6 +134,7 @@ struct ContainerSettingsHubView: View {
     var onTestAnisette: () -> Void = {}
 
     @State private var selectedTab: ContainerSettingsTab
+    @State private var loadedTabs: Set<ContainerSettingsTab>
     @State private var presentedSubSheet: ContainerSettingsSubSheet?
     @Namespace private var tabNamespace
     @Environment(\.colorScheme) private var colorScheme
@@ -144,6 +147,7 @@ struct ContainerSettingsHubView: View {
         onTestAnisette: @escaping () -> Void = {}
     ) {
         self._selectedTab = State(initialValue: initialTab)
+        self._loadedTabs = State(initialValue: [initialTab])
         self._activeSheet = activeSheet
         self._activeModal = activeModal
         self.onTestAnisette = onTestAnisette
@@ -173,12 +177,16 @@ struct ContainerSettingsHubView: View {
 
     var body: some View {
         NavigationStack {
-            Group {
-                switch effectiveTab {
-                case .sandbox:
+            ZStack {
+                if !manager.isAdHocDirectSignMode && (loadedTabs.contains(.sandbox) || effectiveTab == .sandbox) {
                     GnoixMultitaskSettingsView(showsDoneButton: false)
-                        .transition(.opacity)
-                case .signing:
+                        .opacity(effectiveTab == .sandbox ? 1 : 0)
+                        .allowsHitTesting(effectiveTab == .sandbox)
+                        .accessibilityHidden(effectiveTab != .sandbox)
+                        .zIndex(effectiveTab == .sandbox ? 1 : 0)
+                }
+
+                if loadedTabs.contains(.signing) || effectiveTab == .signing {
                     AutoSignSettingsSheetView(
                         activeSheet: $activeSheet,
                         activeModal: $activeModal,
@@ -193,7 +201,10 @@ struct ContainerSettingsHubView: View {
                             }
                         }
                     )
-                    .transition(.opacity)
+                    .opacity(effectiveTab == .signing ? 1 : 0)
+                    .allowsHitTesting(effectiveTab == .signing)
+                    .accessibilityHidden(effectiveTab != .signing)
+                    .zIndex(effectiveTab == .signing ? 1 : 0)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -207,7 +218,6 @@ struct ContainerSettingsHubView: View {
                 }
             }
             .gnoixAmbientBackground(tint: ambientTint)
-            .animation(.easeInOut(duration: 0.35), value: effectiveTab)
             .navigationTitle(manager.isAdHocDirectSignMode ? "自签设置" : "容器设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -224,6 +234,8 @@ struct ContainerSettingsHubView: View {
                     GnoixSetupWizardView()
                 case .appleLogin:
                     AppleLoginSheetView()
+                case .appleAccounts:
+                    AppleAccountsSheetView()
                 case .editUDID:
                     EditUDIDSheetView()
                 case .editAnisette:
@@ -263,7 +275,7 @@ struct ContainerSettingsHubView: View {
                 case .exportP12:
                     ExportContainerP12SheetView()
                 case .mcpControl:
-                    GnoixMCPControlView()
+                    GnoixMCPHostSheetContainer()
                 }
             }
         }
@@ -277,7 +289,8 @@ struct ContainerSettingsHubView: View {
                 Button {
                     guard selectedTab != tab else { return }
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    withAnimation(GnoixDS.select) {
+                    loadedTabs.insert(tab)
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
                         selectedTab = tab
                     }
                 } label: {
@@ -308,10 +321,10 @@ struct ContainerSettingsHubView: View {
                                         )
                                 )
                                 .shadow(
-                                    color: colorScheme == .dark ? .clear : Color.black.opacity(0.08),
-                                    radius: 8,
+                                    color: colorScheme == .dark ? .clear : Color.black.opacity(0.06),
+                                    radius: 2,
                                     x: 0,
-                                    y: 2
+                                    y: 1
                                 )
                                 .matchedGeometryEffect(id: "containerSettingsActiveTab", in: tabNamespace)
                         }
@@ -328,10 +341,10 @@ struct ContainerSettingsHubView: View {
                 .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.14 : 0.65), lineWidth: 0.7)
         )
         .shadow(
-            color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.08),
-            radius: 12,
+            color: Color.black.opacity(colorScheme == .dark ? 0.20 : 0.06),
+            radius: 4,
             x: 0,
-            y: 4
+            y: 2
         )
     }
 }
@@ -394,11 +407,6 @@ struct AutoSignSettingsSheetView: View {
     /// 高危操作的二次确认
     @State private var showingLogoutConfirm: Bool = false
     @State private var showingRemoveP12Confirm: Bool = false
-    /// 签名 Team 改选：拉取到的 Team 列表 / 选择器呈现 / 拉取中 / 拉取失败提示
-    @State private var teamPickerTeams: [ALTTeam] = []
-    @State private var showingTeamPickerSheet: Bool = false
-    @State private var isLoadingTeamChoices: Bool = false
-    @State private var teamFetchErrorMessage: String? = nil
 
     init(
         activeSheet: Binding<AutoSignActiveSheet?>,
@@ -468,6 +476,7 @@ struct AutoSignSettingsSheetView: View {
         switch sub {
         case .setupWizard: GnoixSetupWizardView()
         case .appleLogin: AppleLoginSheetView()
+        case .appleAccounts: AppleAccountsSheetView()
         case .editUDID: EditUDIDSheetView()
         case .editAnisette:
             EditServerURLCard(
@@ -491,7 +500,7 @@ struct AutoSignSettingsSheetView: View {
         case .cloudCertificates: CloudCertificatesSheetView()
         case .otaSettings: OTASettingsSheetView()
         case .exportP12: ExportContainerP12SheetView()
-        case .mcpControl: GnoixMCPControlView()
+        case .mcpControl: GnoixMCPHostSheetContainer()
         }
     }
 
@@ -619,10 +628,10 @@ struct AutoSignSettingsSheetView: View {
                         .buttonStyle(GnoixPressButtonStyle())
                     }
 
-                    GnoixRowDivider(leadingInset: 56)
+                    // Apple ID 7 天签名通道：未登录且无已保存账号时才在此展示登录入口，避免与顶部卡片重复
+                    if !manager.isLoggedInApple && manager.savedAppleAccounts.isEmpty {
+                        GnoixRowDivider(leadingInset: 56)
 
-                    // Apple ID 7 天签名通道（导入 P12 后仍保留登录/会话，类似 SideInstaller 通道）
-                    if !manager.isLoggedInApple {
                         Button {
                             openSubSheet(.appleLogin)
                         } label: {
@@ -641,19 +650,6 @@ struct AutoSignSettingsSheetView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(GnoixPressButtonStyle())
-                    } else {
-                        HStack {
-                            autoSignListRowLabel(
-                                icon: "person.crop.circle.badge.checkmark",
-                                iconColor: .blue,
-                                title: "Apple ID 账号",
-                                subtitle: manager.config.appleID.isEmpty ? "已登录 · 7 天签名通道可用" : manager.config.appleID
-                            )
-                            Spacer()
-                            autoSignCapsuleBadge("已登录", color: .blue)
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 12)
                     }
 
                     GnoixRowDivider(leadingInset: 56)
@@ -823,6 +819,9 @@ struct AutoSignSettingsSheetView: View {
                     .buttonStyle(GnoixPressButtonStyle())
                 }
 
+                // 2.5 3 App 自动突破插件设置（无界面插件在宿主设置中配置）
+                ThreeAppBypassSettingsSection()
+
                 // 3. 开发者工具（收拢低频极客选项）
                 GnoixGroupedCard(title: "更多工具") {
                     NavigationLink {
@@ -887,19 +886,6 @@ struct AutoSignSettingsSheetView: View {
         } message: {
             Text("将删除本机保存的 P12 与描述文件；Apple ID 7 天签名通道与已安装应用不受影响。若本机是唯一副本，删除后无法恢复。")
         }
-        .sheet(isPresented: $showingTeamPickerSheet) {
-            TeamPickerSheetView(
-                teams: teamPickerTeams,
-                selectedTeamID: manager.rememberedTeamIDForCurrentAccount,
-                onSelect: { team in
-                    manager.rememberTeamSelection(team)
-                    showingTeamPickerSheet = false
-                },
-                onCancel: {
-                    showingTeamPickerSheet = false
-                }
-            )
-        }
     }
 
     // MARK: - 顶部账号与证书状态卡
@@ -911,19 +897,26 @@ struct AutoSignSettingsSheetView: View {
         let heroAccent: Color = manager.hasCustomCertificate ? .orange : (isDistribution ? .teal : .blue)
         let heroIcon = (manager.hasCustomCertificate || isDistribution) ? "key.fill" : "apple.logo"
         let heroColors: [Color] = manager.hasCustomCertificate ? [.orange, .pink] : (isDistribution ? [.teal, .blue] : [.blue, .indigo])
+        let canManageAccounts = manager.isLoggedInApple || !manager.savedAppleAccounts.isEmpty
         let heroTitle: String = {
             if isDualChannel { return "ID 签宿主 · 已配 P12" }
             if manager.hasCustomCertificate { return "独立 P12 证书" }
-            if manager.isLoggedInApple { return "Apple 开发者账号" }
+            if manager.isLoggedInApple {
+                let email = manager.displayedActiveAppleID.trimmingCharacters(in: .whitespacesAndNewlines)
+                return email.isEmpty ? "Apple ID 账号" : email
+            }
+            if !manager.savedAppleAccounts.isEmpty { return "未激活 Apple ID" }
             if isDistribution { return "分发证书宿主 · 直签模式" }
             return "免费 Apple ID 签"
         }()
-        let heroSubtitle: String = {
-            if isDualChannel { return "宿主与沙盒沿用 Apple ID · 桌面应用可用 P12 签名" }
+        let heroFallbackSubtitle: String = {
             if manager.hasCustomCertificate { return manager.certInfo.teamName ?? "独立分发证书" }
-            if manager.isLoggedInApple && !manager.config.appleID.isEmpty { return manager.config.appleID }
             if isDistribution { return "已支持直签与内置回环 · 可登录 Apple ID 或导入 P12" }
-            return "支持任意个人账号 · 7 天自动续签"
+            return "点击登录 · 7 天自动续签"
+        }()
+        let sessionNeedsRefresh: Bool = {
+            guard manager.isLoggedInApple, !manager.displayedActiveAppleID.isEmpty else { return false }
+            return !SigningBackendRegistry.shared.current.backendSessionHealth(appleID: manager.displayedActiveAppleID).isHealthy
         }()
         let displayedDays: Int = {
             if isDualChannel, let hostDays = SigningEngine.shared.inspectHostEmbeddedCertificate()?.daysRemaining {
@@ -933,8 +926,33 @@ struct AutoSignSettingsSheetView: View {
         }()
         let daysColor: Color = displayedDays > 3 ? .green : .orange
 
-        VStack(spacing: 14) {
-            HStack(spacing: 12) {
+        let trimmedActiveEmail = manager.displayedActiveAppleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let useAccountAvatar = !isDistribution && !manager.hasCustomCertificate && manager.isLoggedInApple && !trimmedActiveEmail.isEmpty
+        let accountInitial: String = {
+            if let ch = trimmedActiveEmail.first {
+                return String(ch).uppercased()
+            }
+            return "A"
+        }()
+
+        let headerRowContent = HStack(spacing: 12) {
+            if useAccountAvatar {
+                let avatarColors = AppleAccountPalette.gradientColors(forEmail: trimmedActiveEmail)
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: avatarColors,
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 44, height: 44)
+                    .overlay(
+                        Text(accountInitial)
+                            .font(.system(size: 19, weight: .bold, design: .rounded))
+                            .foregroundColor(.white)
+                    )
+            } else {
                 GnoixSoftIconBadge(
                     icon: heroIcon,
                     colors: heroColors,
@@ -942,127 +960,138 @@ struct AutoSignSettingsSheetView: View {
                     iconSize: 19,
                     cornerRadius: 13
                 )
+            }
 
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(heroTitle)
-                            .font(.system(size: 15.5, weight: .bold))
-                            .foregroundColor(.primary)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(heroTitle)
+                    .font(.system(size: 15.5, weight: .bold))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
 
+                if manager.isLoggedInApple || isDualChannel {
+                    HStack(spacing: 5) {
                         Circle()
-                            .fill(Color.green)
+                            .fill(daysColor)
                             .frame(width: 6, height: 6)
-                    }
 
-                    Text(heroSubtitle)
+                        Text(isDualChannel ? "宿主剩 \(displayedDays) 天" : "剩余 \(displayedDays) 天")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(daysColor)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+
+                        if isDualChannel, !trimmedActiveEmail.isEmpty {
+                            Text("·")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                            Text(trimmedActiveEmail)
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        } else if let displayedTeam = manager.displayedTeamID, !displayedTeam.isEmpty {
+                            Text("·")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                            Text(displayedTeam)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        if sessionNeedsRefresh {
+                            Text("需刷新")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundColor(.orange)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+                } else if !manager.savedAppleAccounts.isEmpty {
+                    Text("共保存 \(manager.savedAppleAccounts.count) 个账号 · 点击恢复")
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
                         .lineLimit(1)
-
-                    if manager.isLoggedInApple && !manager.config.appleID.isEmpty {
-                        let health = SigningBackendRegistry.shared.current.backendSessionHealth(appleID: manager.config.appleID)
-                        HStack(spacing: 4) {
-                            Image(systemName: health.isHealthy ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
-                                .font(.system(size: 9.5))
-                                .foregroundColor(health.isHealthy ? .green : .orange)
-                            Text(health.label)
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundColor(health.isHealthy ? .secondary : .orange)
-                                .lineLimit(1)
-                            if health.hasSharedPrivateKey {
-                                Text("· 私钥已同步")
-                                    .font(.system(size: 10.5))
-                                    .foregroundColor(.blue.opacity(0.85))
-                                    .lineLimit(1)
-                            }
-                        }
-                    }
+                } else {
+                    Text(heroFallbackSubtitle)
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
                 }
-
-                Spacer(minLength: 6)
-
-                VStack(alignment: .center, spacing: 1) {
-                    HStack(alignment: .firstTextBaseline, spacing: 2) {
-                        Text("\(displayedDays)")
-                            .font(.system(size: 20, weight: .bold, design: .rounded))
-                        Text("天")
-                            .font(.system(size: 11, weight: .semibold))
-                    }
-                    .foregroundColor(daysColor)
-                    Text(isDualChannel ? "宿主有效期" : "证书有效期")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundColor(daysColor.opacity(0.85))
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(
-                    RoundedRectangle(cornerRadius: 13, style: .continuous)
-                        .fill(daysColor.opacity(0.12))
-                )
             }
 
-            if manager.isLoggedInApple && !manager.config.appleID.isEmpty {
-                GnoixRowDivider(leadingInset: 0)
+            Spacer(minLength: 4)
 
-                Button {
-                    loadTeamChoicesForSettings()
-                } label: {
-                    HStack(spacing: 10) {
-                        GnoixSoftIconBadge(
-                            icon: "person.2.circle.fill",
-                            color: .blue,
-                            size: 30,
-                            iconSize: 14,
-                            cornerRadius: 8.5,
-                            isSoftTint: true
-                        )
+            if canManageAccounts {
+                let chipColor: Color = manager.isLoggedInApple ? .blue : .orange
+                let isMultiActive = manager.isLoggedInApple && manager.savedAppleAccounts.count > 1
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("签名 Team")
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundColor(.primary)
-                            if let rememberedID = manager.rememberedTeamIDForCurrentAccount {
-                                let displayName: String = {
-                                    if manager.certInfo.teamID == rememberedID, let name = manager.certInfo.teamName, !name.isEmpty {
-                                        return "\(name)（\(rememberedID)）"
-                                    }
-                                    return rememberedID
-                                }()
-                                Text("已选：\(displayName)")
-                                    .font(.system(size: 11.5))
-                                    .foregroundColor(.secondary)
-                                    .lineLimit(1)
-                            } else {
-                                Text("自动（上次使用或列表首个）")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundColor(.orange)
-                                    .lineLimit(1)
-                            }
-                        }
-
-                        Spacer()
-
-                        if isLoadingTeamChoices {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            GnoixMenuValueChip(text: "改选", tint: .blue)
-                        }
+                HStack(spacing: 4) {
+                    if !manager.isLoggedInApple {
+                        Text("恢复(\(manager.savedAppleAccounts.count))")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .bold))
+                    } else if isMultiActive {
+                        Image(systemName: "arrow.left.arrow.right")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text("\(manager.savedAppleAccounts.count) 账号")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    } else {
+                        Text("账号")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .bold))
                     }
-                    .contentShape(Rectangle())
+                }
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundColor(chipColor)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(chipColor.opacity(0.12))
+                .overlay(
+                    Capsule().strokeBorder(chipColor.opacity(0.22), lineWidth: 0.7)
+                )
+                .clipShape(Capsule())
+            } else {
+                Text("\(displayedDays) 天")
+                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .foregroundColor(daysColor)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(daysColor.opacity(0.12))
+                    .overlay(
+                        Capsule().strokeBorder(daysColor.opacity(0.22), lineWidth: 0.7)
+                    )
+                    .clipShape(Capsule())
+            }
+        }
+        .contentShape(Rectangle())
+
+        VStack(spacing: 14) {
+            if canManageAccounts {
+                Button {
+                    openSubSheet(.appleAccounts)
+                } label: {
+                    headerRowContent
                 }
                 .buttonStyle(GnoixPressButtonStyle())
-                .disabled(isLoadingTeamChoices)
-
-                if let teamError = teamFetchErrorMessage {
-                    Text(teamError)
-                        .font(.system(size: 11))
-                        .foregroundColor(.orange)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+            } else if !isDistribution && !manager.hasCustomCertificate {
+                Button {
+                    openSubSheet(.appleLogin)
+                } label: {
+                    headerRowContent
                 }
+                .buttonStyle(GnoixPressButtonStyle())
+            } else {
+                headerRowContent
             }
 
-            if manager.isLoggedInApple && !manager.config.appleID.isEmpty {
+            if manager.isLoggedInApple && !manager.displayedActiveAppleID.isEmpty {
                 GnoixRowDivider(leadingInset: 0)
 
                 NavigationLink {
@@ -1077,7 +1106,7 @@ struct AutoSignSettingsSheetView: View {
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundColor(.primary)
                             Spacer()
-                            Text("\(manager.effectiveUsedAppIDQuota)/\(manager.effectiveMaxAppIDQuota)")
+                            Text("\(manager.displayedUsedAppIDQuota)/\(manager.displayedMaxAppIDQuota)")
                                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
                                 .foregroundColor(.secondary)
                             Image(systemName: "chevron.right")
@@ -1086,10 +1115,10 @@ struct AutoSignSettingsSheetView: View {
                         }
 
                         AppIDQuotaSlotBar(
-                            liveCount: manager.registeredAppIDs.count,
-                            coolingCount: manager.coolingHistoryAppIDs.count,
-                            unknownCount: manager.unknownHistoricalAppIDQuota,
-                            maxQuota: manager.effectiveMaxAppIDQuota,
+                            liveCount: manager.displayedRegisteredAppIDs.count,
+                            coolingCount: manager.displayedCoolingHistoryAppIDs.count,
+                            unknownCount: manager.displayedUnknownHistoricalAppIDQuota,
+                            maxQuota: manager.displayedMaxAppIDQuota,
                             barHeight: 5.5,
                             spacing: 4
                         )
@@ -1097,8 +1126,6 @@ struct AutoSignSettingsSheetView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(GnoixPressButtonStyle())
-
-                GnoixRowDivider(leadingInset: 0)
 
                 HStack(spacing: 10) {
                     Button {
@@ -1111,14 +1138,16 @@ struct AutoSignSettingsSheetView: View {
                                 .font(.system(size: 12.5, weight: .semibold))
                         }
                         .foregroundColor(.blue)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 36)
                         .background(Color.blue.opacity(0.11))
-                        .clipShape(Capsule())
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .strokeBorder(Color.blue.opacity(0.20), lineWidth: 0.6)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                     }
                     .buttonStyle(GnoixPressButtonStyle())
-
-                    Spacer()
 
                     Button(role: .destructive) {
                         showingLogoutConfirm = true
@@ -1127,13 +1156,17 @@ struct AutoSignSettingsSheetView: View {
                             Image(systemName: "rectangle.portrait.and.arrow.right")
                                 .font(.system(size: 11.5, weight: .semibold))
                             Text("退出账号")
-                                .font(.system(size: 12.5, weight: .medium))
+                                .font(.system(size: 12.5, weight: .semibold))
                         }
                         .foregroundColor(.red)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 36)
                         .background(Color.red.opacity(0.10))
-                        .clipShape(Capsule())
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .strokeBorder(Color.red.opacity(0.18), lineWidth: 0.6)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                     }
                     .buttonStyle(GnoixPressButtonStyle())
                 }
@@ -1146,28 +1179,6 @@ struct AutoSignSettingsSheetView: View {
             tintWash: heroAccent
         )
     }
-
-    private func loadTeamChoicesForSettings() {
-        guard !isLoadingTeamChoices else { return }
-        isLoadingTeamChoices = true
-        teamFetchErrorMessage = nil
-        AppleAuthService.shared.fetchAvailableTeams { result in
-            DispatchQueue.main.async {
-                isLoadingTeamChoices = false
-                switch result {
-                case .success(let teams):
-                    if teams.isEmpty {
-                        teamFetchErrorMessage = "未获取到可用的开发者 Team，请确认账号状态后重试。"
-                    } else {
-                        teamPickerTeams = teams
-                        showingTeamPickerSheet = true
-                    }
-                case .failure(let error):
-                    teamFetchErrorMessage = "获取 Team 列表失败：\(error.localizedDescription)"
-                }
-            }
-        }
-    }
 }
 
 // MARK: - 二级子页：开发者工具（统一收口全App低频极客选项）
@@ -1176,6 +1187,7 @@ struct AutoSignAdvancedSettingsView: View {
     @ObservedObject private var manager = AutoSignManager.shared
     @ObservedObject private var multitaskManager = GnoixMultitaskManager.shared
     @ObservedObject private var switcherPluginManager = GnoixSwitcherPluginManager.shared
+    @ObservedObject private var mcpRegistry = GnoixMCPRegistry.shared
 
     let onOpenSubSheet: (ContainerSettingsSubSheet) -> Void
     let onSyncToContainer: () -> Void
@@ -1276,12 +1288,14 @@ struct AutoSignAdvancedSettingsView: View {
                             icon: "terminal.fill",
                             iconColor: .teal,
                             title: "AI 插件调试 (MCP)",
-                            subtitle: GnoixMCPServer.shared.isRunning ? "监听中 · 允许 AI 编码助手远程排查" : "支持 Claude Desktop / Cursor 远程调试"
+                            subtitle: mcpRegistry.isPluginLoaded
+                                ? (mcpRegistry.isRunning ? "监听中 · 允许 AI 编码助手远程排查" : "支持 Claude Desktop / Cursor 远程调试")
+                                : "按需插件 · 支持 Claude Desktop / Cursor 远程调试"
                         )
                         Spacer()
                         autoSignCapsuleBadge(
-                            GnoixMCPServer.shared.isRunning ? "监听中" : "未启动",
-                            color: GnoixMCPServer.shared.isRunning ? .green : .secondary
+                            mcpRegistry.isPluginLoaded ? (mcpRegistry.isRunning ? "监听中" : "未启动") : "按需插件",
+                            color: mcpRegistry.isRunning ? .green : .secondary
                         )
                     }
                 }
@@ -1464,12 +1478,16 @@ struct AppleLoginSheetView: View {
         case password
     }
 
+    var isAddingAccount: Bool = false
+    var prefillAppleID: String? = nil
+
     @Environment(\.presentationMode) var presentationMode
     @ObservedObject var manager = AutoSignManager.shared
     @State private var inputAppleID: String = ""
     @State private var inputPassword: String = ""
     @State private var showPassword: Bool = false
     @State private var showingAnisetteConfigModal: Bool = false
+    @State private var initialLoginCompletionCount: Int = 0
     @FocusState private var focusedField: LoginField?
     @FocusState private var is2FAFocused: Bool
     
@@ -1486,7 +1504,7 @@ struct AppleLoginSheetView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
-            .navigationTitle(LocalizedStringKey(manager.showingTwoFactorInput ? "双重认证" : "登录 Apple ID"))
+            .navigationTitle(LocalizedStringKey(manager.showingTwoFactorInput ? "双重认证" : (isAddingAccount && prefillAppleID == nil ? "添加 Apple ID" : "登录 Apple ID")))
             .navigationBarTitleDisplayMode(.inline)
             .sheet(isPresented: $showingAnisetteConfigModal) {
                 EditServerURLCard(
@@ -1555,7 +1573,13 @@ struct AppleLoginSheetView: View {
                 }
             }
             .onChange(of: manager.isLoggedInApple) { loggedIn in
-                if loggedIn {
+                if loggedIn && !isAddingAccount {
+                    dismissKeyboard()
+                    presentationMode.wrappedValue.dismiss()
+                }
+            }
+            .onChange(of: manager.appleLoginCompletionCount) { count in
+                if count > initialLoginCompletionCount {
                     dismissKeyboard()
                     presentationMode.wrappedValue.dismiss()
                 }
@@ -1568,11 +1592,28 @@ struct AppleLoginSheetView: View {
                 }
             }
             .onAppear {
-                if !manager.config.appleID.isEmpty {
-                    inputAppleID = manager.config.appleID
+                manager.isAppleLoginSheetActive = true
+                initialLoginCompletionCount = manager.appleLoginCompletionCount
+                if isAddingAccount {
+                    if let prefill = prefillAppleID, !prefill.isEmpty {
+                        inputAppleID = prefill
+                    } else {
+                        inputAppleID = ""
+                    }
+                    inputPassword = ""
+                } else {
+                    if !manager.config.appleID.isEmpty {
+                        inputAppleID = manager.config.appleID
+                    }
+                    if let savedPwd = SecureStore.value(for: "gnoix_apple_password") ?? SecureStore.value(for: "wftv_apple_password") ?? (manager.applePassword.isEmpty ? nil : manager.applePassword) {
+                        inputPassword = savedPwd
+                    }
                 }
-                if let savedPwd = SecureStore.value(for: "gnoix_apple_password") ?? SecureStore.value(for: "wftv_apple_password") ?? (manager.applePassword.isEmpty ? nil : manager.applePassword) {
-                    inputPassword = savedPwd
+            }
+            .onDisappear {
+                manager.isAppleLoginSheetActive = false
+                if manager.isLoggingInApple && !manager.showingTwoFactorInput {
+                    manager.cancelInFlightLoginIfNeeded()
                 }
             }
         }

@@ -58,16 +58,33 @@ public final class AutoSignManager: ObservableObject {
             }
             return trimmed
         }
-        if let saved = isValid(UserDefaults.standard.string(forKey: "gnoix_apple_team_id"))
+        let activeEmail = config.appleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeKey = activeEmail.lowercased()
+        if !activeKey.isEmpty,
+           let selectedTeam = isValid(config.selectedTeamIDByAppleID[activeKey]) {
+            return selectedTeam
+        }
+        if !activeEmail.isEmpty,
+           let acctTeam = isValid(AppleAccountStore.shared.record(forEmail: activeEmail)?.lastTeamID) {
+            return acctTeam
+        }
+        // 仅当 Keychain 中记录的活跃邮箱为空或与 config.appleID 一致时，才信任全局 gnoix_apple_team_id 槽位，防止跨账号串用
+        let kcEmail = (SecureStore.value(for: "gnoix_apple_id") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let kcMatchesActive = activeEmail.isEmpty || kcEmail.isEmpty || kcEmail.caseInsensitiveCompare(activeEmail) == .orderedSame
+        if kcMatchesActive,
+           let saved = isValid(UserDefaults.standard.string(forKey: "gnoix_apple_team_id"))
             ?? isValid(SecureStore.value(for: "gnoix_apple_team_id"))
             ?? isValid(SecureStore.value(for: "wftv_apple_team_id")) {
             return saved
         }
-        if let certTeam = isValid(certInfo.teamID) {
-            return certTeam
-        }
-        if let hostTeam = isValid(SigningEngine.shared.getCurrentAppTeamIdentifier()) {
-            return hostTeam
+        // 多账号模式下禁止回落到宿主的 Team ID，避免第二个账号未拉取 Team 时误用第一个账号的 Team ID
+        if savedAppleAccounts.count <= 1 || activeEmail.isEmpty {
+            if let certTeam = isValid(certInfo.teamID) {
+                return certTeam
+            }
+            if let hostTeam = isValid(SigningEngine.shared.getCurrentAppTeamIdentifier()) {
+                return hostTeam
+            }
         }
         return nil
     }
@@ -106,6 +123,21 @@ public final class AutoSignManager: ObservableObject {
     @Published public var cloudCert7460PromptMessage: String? = nil
     /// 续签前检测到已登录账号缺少长效 GrandSlam 票据时，弹窗引导重置指纹 + 退出并重登
     @Published public var showingMissingGrandSlamTicketPrompt: Bool = false
+    /// 已加密保存的全部 Apple ID 账号摘要（支持多账号免密秒切）
+    @Published public var savedAppleAccounts: [AppleAccountSummary] = []
+    /// 每次完成一次新账号/刷新登录时自增，供「添加账号」弹窗准确检测完成事件
+    @Published public var appleLoginCompletionCount: Int = 0
+    /// 当前是否正由 AppleLoginSheetView 内嵌展示登录/2FA 流程（避免外部重复弹出 TwoFactorSheetView）
+    var isAppleLoginSheetActive: Bool = false
+    /// 发起新账号登录/重登前的活跃账号邮箱，用于在失败或取消 2FA 后自动恢复原会话
+    var previousAccountBeforeLogin: String? = nil
+    /// 当前正在进行的 Apple ID 登录任务句柄（弹窗关闭时立即取消，防止后台空转锤击苹果接口）
+    var activeAppleLoginTask: Task<Void, Never>? = nil
+    /// 按账号记录被动拉取 App ID 列表失败时间戳（30 秒退避，防止切换界面高频触发 -22411 / 1100 风暴）
+    var lastAppIDsFetchFailureByAccount: [String: Date] = [:]
+    /// 拉取配额期间若发生重复触发或切号，记录待补拉标记（结束后最多补拉一次）
+    private var pendingRefetchAppIDsForce: Bool = false
+    private var hasPendingRefetchRequest: Bool = false
     /// 签名 Team「恰时询问」待呈现标志：多 Team 且无记忆/无历史时由前台入口置位，AutoSignView 据此弹出 Team 选择器
     @Published public var showingTeamPicker: Bool = false
     /// 恰时询问时待用户选择的 Team 列表（由 ensureTeamSelectionForInteractiveUse 填充）
@@ -119,6 +151,8 @@ public final class AutoSignManager: ObservableObject {
     @Published public var showingCertReuseDecision: Bool = false
     /// 决策页展示用的拦截信息（云端活跃证书张数 / 最近到期日），来自预检旁路记录
     @Published public var pendingCertReuseInfo: (count: Int, nearestExpiration: String?)? = nil
+    /// 触发 7460 拦截时的实际操作账号邮箱，确保决策页查/撤该账号的云端证书
+    @Published public var pendingCertReuseAccountEmail: String? = nil
     /// 决策完成后要重试的原操作（内部状态，不发布）
     var pendingCertReuseContext: CertReuseRetryContext? = nil
     /// 重试轮次标志：决策后重试若再次被 7460 拦截，按普通失败文案收尾、不再弹窗（防死循环），由 consumeCertReuseBlock 消费
@@ -141,12 +175,13 @@ public final class AutoSignManager: ObservableObject {
             targetBundleIDOverride: String?,
             keepExtensionsOverride: Bool?,
             signingRouteOverride: SigningRoute?,
-            displayNameOverride: String?
+            displayNameOverride: String?,
+            appleIDOverride: String?
         )
     }
 
     private func cleanupStagedRetryIPA(for context: CertReuseRetryContext?) {
-        guard case .installExternalIPA(_, let stagedCopyURL, _, _, _, _) = context,
+        guard case .installExternalIPA(_, let stagedCopyURL, _, _, _, _, _) = context,
               let stagedCopyURL else { return }
         try? FileManager.default.removeItem(at: stagedCopyURL)
     }
@@ -221,7 +256,7 @@ public final class AutoSignManager: ObservableObject {
         }
         cleanupStagedRetryIPA(for: pendingCertReuseContext)
         let resolvedContext: CertReuseRetryContext
-        if case .installExternalIPA(let url, nil, let targetBundleIDOverride, let keepExtensionsOverride, let signingRouteOverride, let displayNameOverride) = context {
+        if case .installExternalIPA(let url, nil, let targetBundleIDOverride, let keepExtensionsOverride, let signingRouteOverride, let displayNameOverride, let appleIDOverride) = context {
             let stagedURL = stageIPAForCertReuseRetry(url)
             resolvedContext = .installExternalIPA(
                 url: url,
@@ -229,12 +264,15 @@ public final class AutoSignManager: ObservableObject {
                 targetBundleIDOverride: targetBundleIDOverride,
                 keepExtensionsOverride: keepExtensionsOverride,
                 signingRouteOverride: signingRouteOverride,
-                displayNameOverride: displayNameOverride
+                displayNameOverride: displayNameOverride,
+                appleIDOverride: appleIDOverride
             )
         } else {
             resolvedContext = context
         }
         pendingCertReuseInfo = (count: block.count, nearestExpiration: block.nearestExpiration)
+        let activeEmail = config.appleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        pendingCertReuseAccountEmail = activeEmail.isEmpty ? nil : activeEmail
         pendingCertReuseContext = resolvedContext
         showingCertReuseDecision = true
         return true
@@ -246,6 +284,7 @@ public final class AutoSignManager: ObservableObject {
         let context = pendingCertReuseContext
         pendingCertReuseContext = nil
         pendingCertReuseInfo = nil
+        pendingCertReuseAccountEmail = nil
         showingCertReuseDecision = false
         guard let context = context else {
             statusMessage = "已撤销所选证书。请重新点击签名或续签以继续。"
@@ -257,10 +296,14 @@ public final class AutoSignManager: ObservableObject {
         statusMessage = "已撤销所选证书，正在继续原任务..."
         switch context {
         case .manualRenewAll:
-            runManualRenew()
+            Task {
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                self.runManualRenew()
+            }
         case .performRenew(let force):
             Task {
                 defer { self.certReuseRetrySuppressed = false }
+                try? await Task.sleep(nanoseconds: 450_000_000)
                 let res = await performRenew(force: force)
                 if !res.success, !self.showingCertReuseDecision, self.pendingCertReuseContext == nil, !self.showingAlert {
                     self.alertMessage = res.message
@@ -270,6 +313,7 @@ public final class AutoSignManager: ObservableObject {
         case .renewSingleApp(let app):
             Task {
                 defer { self.certReuseRetrySuppressed = false }
+                try? await Task.sleep(nanoseconds: 450_000_000)
                 let res = await renewSingleApp(app)
                 if !res.success, !self.showingCertReuseDecision, self.pendingCertReuseContext == nil, !self.showingAlert {
                     self.alertMessage = res.message
@@ -279,6 +323,7 @@ public final class AutoSignManager: ObservableObject {
         case .syncAppleCertificateToContainer:
             Task {
                 defer { self.certReuseRetrySuppressed = false }
+                try? await Task.sleep(nanoseconds: 450_000_000)
                 await silentSyncAppleCertificateToContainer()
                 if !self.showingCertReuseDecision, self.pendingCertReuseContext == nil, !self.showingAlert {
                     self.statusMessage = "已撤销所选证书并完成 Apple ID 证书同步。"
@@ -289,6 +334,7 @@ public final class AutoSignManager: ObservableObject {
         case .installExistingAppToSpringboard(let app):
             Task {
                 defer { self.certReuseRetrySuppressed = false }
+                try? await Task.sleep(nanoseconds: 450_000_000)
                 let res = await installExistingAppToSpringboard(app)
                 if !self.showingCertReuseDecision, self.pendingCertReuseContext == nil {
                     self.alertMessage = res.message
@@ -298,13 +344,14 @@ public final class AutoSignManager: ObservableObject {
         case .resignAndInstallApp(let app):
             Task {
                 defer { self.certReuseRetrySuppressed = false }
+                try? await Task.sleep(nanoseconds: 450_000_000)
                 let res = await resignAndInstallApp(app)
                 if !self.showingCertReuseDecision, self.pendingCertReuseContext == nil {
                     self.alertMessage = res.message
                     self.showingAlert = true
                 }
             }
-        case .installExternalIPA(let url, let stagedCopyURL, let targetBundleIDOverride, let keepExtensionsOverride, let signingRouteOverride, let displayNameOverride):
+        case .installExternalIPA(let url, let stagedCopyURL, let targetBundleIDOverride, let keepExtensionsOverride, let signingRouteOverride, let displayNameOverride, let appleIDOverride):
             let retryURL = stagedCopyURL ?? url
             if let displayNameOverride, !displayNameOverride.isEmpty {
                 self.pendingInstallDisplayName = displayNameOverride
@@ -321,11 +368,14 @@ public final class AutoSignManager: ObservableObject {
                         try? FileManager.default.removeItem(at: stagedCopyURL)
                     }
                 }
+                // 等待决策 Sheet 完成收起动画，避免后续 UIAlertController/Modal 呈现冲突造成卡死
+                try? await Task.sleep(nanoseconds: 450_000_000)
                 let res = await installExternalIPA(
                     url: retryURL,
                     targetBundleIDOverride: targetBundleIDOverride,
                     keepExtensionsOverride: keepExtensionsOverride,
-                    signingRouteOverride: signingRouteOverride
+                    signingRouteOverride: signingRouteOverride,
+                    appleIDOverride: appleIDOverride
                 )
                 if !res.success, !self.showingCertReuseDecision, self.pendingCertReuseContext == nil, !self.showingAlert {
                     self.alertMessage = res.message
@@ -340,6 +390,7 @@ public final class AutoSignManager: ObservableObject {
         cleanupStagedRetryIPA(for: pendingCertReuseContext)
         pendingCertReuseContext = nil
         pendingCertReuseInfo = nil
+        pendingCertReuseAccountEmail = nil
         showingCertReuseDecision = false
         statusMessage = "已取消证书重置，本次操作未执行。"
     }
@@ -519,15 +570,18 @@ public final class AutoSignManager: ObservableObject {
 
     public var effectiveRemainingAppIDQuota: Int {
         if let avail = appIDAvailableQuantity {
-            return max(0, avail)
+            return min(effectiveMaxAppIDQuota, max(0, avail))
         }
         let trackedCount = registeredAppIDs.count + coolingHistoryAppIDs.count
         return max(0, effectiveMaxAppIDQuota - trackedCount)
     }
 
     public var effectiveUsedAppIDQuota: Int {
+        if appIDAvailableQuantity != nil {
+            return min(effectiveMaxAppIDQuota, max(0, effectiveMaxAppIDQuota - effectiveRemainingAppIDQuota))
+        }
         let trackedCount = registeredAppIDs.count + coolingHistoryAppIDs.count
-        return max(trackedCount, effectiveMaxAppIDQuota - effectiveRemainingAppIDQuota)
+        return min(effectiveMaxAppIDQuota, max(0, trackedCount))
     }
     
     /// 在启用 7 天历史账本之前已被删除、无法再从苹果拉取名称的未知历史占用数
@@ -561,6 +615,93 @@ public final class AutoSignManager: ObservableObject {
     @Published public var pendingInstallSigningRoute: SigningRoute? = nil
     /// #26：安装/签名前允许用户自定义应用显示名称（仅覆盖 CFBundleDisplayName/CFBundleName，不改 Bundle ID）
     @Published public var pendingInstallDisplayName: String? = nil
+    /// 本次安装弹窗配置的「安装设置」（用后即清）
+    @Published public var pendingInstallSettings: PreInstallSettings? = nil
+    /// 本次安装弹窗临时选中的 Apple ID（仅作用于本次安装，不改动当前页面选中账号）
+    @Published public var pendingInstallAppleID: String? = nil
+    /// 临时切号执行安装/续签时锁住页面展示的原选中账号邮箱，避免界面闪烁跳号
+    @Published public internal(set) var pinnedDisplayAppleID: String? = nil
+    /// 临时切号执行期间锁定的页面展示快照（邮箱 + Team ID + App ID 列表与周配额同源）
+    @Published public internal(set) var pinnedDisplaySnapshot: ScopedAppleAccountSnapshot? = nil
+    /// 当前内存中 registeredAppIDs / appIDAvailableQuantity / appIDMaxQuantity 的权威归属邮箱（小写）
+    internal var registeredAppIDsOwnerEmail: String? = nil
+    /// 启动期账户引导完成标志（防止快捷指令冷启动 1.2s 后异步回写覆盖当前账号）
+    private var hasHydratedAccountBootstrap: Bool = false
+
+    /// 面向 UI 展示的当前选中 Apple ID（临时切号执行期间保持显示原页面账号）
+    public var displayedActiveAppleID: String {
+        let pinned = pinnedDisplayAppleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return pinned.isEmpty ? config.appleID : pinned
+    }
+
+    /// 面向 UI 展示的 Team ID（严格按 displayedActiveAppleID 解析，杜绝切号期间混显 B 账号 Team）
+    public var displayedTeamID: String? {
+        let isValid: (String?) -> String? = { raw in
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty, trimmed != "未知", trimmed.lowercased() != "unknown" else {
+                return nil
+            }
+            return trimmed
+        }
+        let email = displayedActiveAppleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = email.lowercased()
+        if !key.isEmpty {
+            if let selected = isValid(config.selectedTeamIDByAppleID[key]) {
+                return selected
+            }
+            if let stored = isValid(AppleAccountStore.shared.record(forEmail: email)?.lastTeamID) {
+                return stored
+            }
+        }
+        if pinnedDisplaySnapshot == nil && savedAppleAccounts.count <= 1 {
+            return currentEffectiveTeamID
+        }
+        return nil
+    }
+
+    public var displayedRegisteredAppIDs: [RegisteredAppID] {
+        pinnedDisplaySnapshot?.originalRegisteredAppIDs ?? registeredAppIDs
+    }
+
+    public var displayedCoolingHistoryAppIDs: [RegisteredAppID] {
+        pinnedDisplaySnapshot?.originalCoolingHistory ?? coolingHistoryAppIDs
+    }
+
+    public var displayedAppIDAvailableQuantity: Int? {
+        if let snap = pinnedDisplaySnapshot {
+            return snap.originalAvailableQty
+        }
+        return appIDAvailableQuantity
+    }
+
+    public var displayedMaxAppIDQuota: Int {
+        if let snap = pinnedDisplaySnapshot {
+            return snap.originalMaxQty > 0 ? snap.originalMaxQty : 10
+        }
+        return effectiveMaxAppIDQuota
+    }
+
+    public var displayedRemainingAppIDQuota: Int {
+        let maxQ = displayedMaxAppIDQuota
+        if let avail = displayedAppIDAvailableQuantity {
+            return min(maxQ, max(0, avail))
+        }
+        let tracked = displayedRegisteredAppIDs.count + displayedCoolingHistoryAppIDs.count
+        return max(0, maxQ - tracked)
+    }
+
+    public var displayedUsedAppIDQuota: Int {
+        let maxQ = displayedMaxAppIDQuota
+        if displayedAppIDAvailableQuantity != nil {
+            return min(maxQ, max(0, maxQ - displayedRemainingAppIDQuota))
+        }
+        let tracked = displayedRegisteredAppIDs.count + displayedCoolingHistoryAppIDs.count
+        return min(maxQ, max(0, tracked))
+    }
+
+    public var displayedUnknownHistoricalAppIDQuota: Int {
+        max(0, displayedUsedAppIDQuota - displayedRegisteredAppIDs.count - displayedCoolingHistoryAppIDs.count)
+    }
 
     /// 分享扩展「用 Gnoix 打开」最近一次处理的请求 ID / 时间，避免冷启动时 AppDelegate 与 SceneDelegate 重复消费
     var lastHandledHostOpenRequestID: String? = nil
@@ -632,6 +773,8 @@ public final class AutoSignManager: ObservableObject {
     let pairingKey = "gnoix_autosign_pairing_v1"
     let sideloadedAppsKey = "gnoix_sideloaded_apps_v1"
     let registeredAppIDsKey = "gnoix_registered_app_ids_v1"
+    let registeredAppIDsOwnerKey = "gnoix_appid_cache_owner_v1"
+    let registeredAppIDsByAccountKey = "gnoix_registered_app_ids_by_account_v2"
     let appIDHistoryLedgerKey = "gnoix_appid_history_ledger_v1"
     let isLoggedInAppleKey = "gnoix_is_logged_in_apple"
 
@@ -644,6 +787,10 @@ public final class AutoSignManager: ObservableObject {
     private init() {
         // 第 0/2/3 批 hotd0g 防御：启动时清理旧版明文残留（SibootRescue、Documents 证书双文件、临时配对文件）
         Self.performLegacyPlaintextCleanup()
+        // 后台异步清理因 OOM/中断残留的迁移临时文件（避免 10GB+ tmp 占用）
+        DispatchQueue.global(qos: .utility).async {
+            HostMigrationService.shared.cleanupAbandonedTempFiles()
+        }
         // 1. 毫秒级轻量读取基础配置 (仅读 UserDefaults，0 Keychain / 0 FFI / 0 云端备份同步阻塞)
         loadData()
 
@@ -678,16 +825,80 @@ public final class AutoSignManager: ObservableObject {
                    self.certInfo.fingerprint != newCert.fingerprint {
                     self.certInfo = newCert
                 }
+                if self.hasHydratedAccountBootstrap || self.isProcessing || self.pinnedDisplayAppleID != nil {
+                    NSLog("[AutoSignManager] ℹ️ 账户已完成后台水合或正在临时执行任务，跳过冷启动异步账户状态回写")
+                    return
+                }
                 if let sid = discoveredID {
                     self.config.appleID = sid
                     self.saveConfig()
-                    self.coolingHistoryAppIDs = self.loadActiveCoolingHistoryAppIDs(for: sid)
+                    self.hydrateAppIDQuotaFromLocalCache(forEmail: sid)
                 }
+                self.reconcileActiveKeychainWithConfigIfNeeded(reason: "cold_launch_bootstrap")
                 self.applePassword = pwd
                 self.isLoggedInApple = loggedIn
                 UserDefaults.standard.set(loggedIn, forKey: appleIDFlagKey)
+                let finalAppleID = self.config.appleID.trimmingCharacters(in: .whitespacesAndNewlines)
+                if loggedIn && !finalAppleID.isEmpty {
+                    let activeTeamID = self.rememberedTeamIDForCurrentAccount ?? self.certInfo.teamID
+                    let activeTeamName = (self.certInfo.teamID == activeTeamID) ? self.certInfo.teamName : nil
+                    let usedQuota = self.verifiedUsedQuotaForSnapshot(email: finalAppleID)
+                    AppleAccountStore.shared.migrateActiveAccountIfNeeded(
+                        email: finalAppleID,
+                        teamID: activeTeamID,
+                        teamName: activeTeamName,
+                        appIDUsed: usedQuota,
+                        appIDMax: self.appIDMaxQuantity
+                    )
+                }
+                self.savedAppleAccounts = AppleAccountStore.shared.allSummaries()
+                self.hasHydratedAccountBootstrap = true
             }
         }
+    }
+
+    /// 供快捷指令 / 后台任务冷启动时同步水合多账号状态与归属信息，杜绝冷启动 1.2s 窗口期串号或漏账号
+    @MainActor
+    public func ensureAccountsHydratedForBackgroundUse() {
+        guard !hasHydratedAccountBootstrap else { return }
+        self.reconcileActiveKeychainWithConfigIfNeeded(reason: "background_hydrate")
+        let pwd = SecureStore.value(for: "gnoix_apple_password") ?? SecureStore.value(for: "wftv_apple_password") ?? ""
+        var savedAppleID = self.config.appleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if savedAppleID.isEmpty, let sid = SigningBackendRegistry.shared.current.getSavedAppleID(), !sid.isEmpty {
+            savedAppleID = sid.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.config.appleID = savedAppleID
+            self.saveConfig()
+            self.hydrateAppIDQuotaFromLocalCache(forEmail: savedAppleID)
+        }
+        SigningBackendRegistry.shared.current.syncSessionToSecureStore(appleID: savedAppleID)
+
+        let hasAppleID = !savedAppleID.isEmpty
+        let hasSession = hasAppleID && (
+            SigningBackendRegistry.shared.current.hasSavedSession(appleID: savedAppleID)
+                || SigningBackendRegistry.shared.current.hasSavedSession(appleID: "")
+        )
+        let hasToken = hasAppleID && AppleAuthService.shared.getStoredSessionToken() != nil
+        let hasPassword = hasAppleID && !pwd.isEmpty
+        let loggedIn = hasAppleID && (hasSession || hasToken || hasPassword || AppleAuthService.shared.isLoggedIn)
+
+        self.applePassword = pwd
+        self.isLoggedInApple = loggedIn
+        UserDefaults.standard.set(loggedIn, forKey: isLoggedInAppleKey)
+        if loggedIn && !savedAppleID.isEmpty {
+            let activeTeamID = self.rememberedTeamIDForCurrentAccount ?? self.certInfo.teamID
+            let activeTeamName = (self.certInfo.teamID == activeTeamID) ? self.certInfo.teamName : nil
+            let usedQuota = self.verifiedUsedQuotaForSnapshot(email: savedAppleID)
+            AppleAccountStore.shared.migrateActiveAccountIfNeeded(
+                email: savedAppleID,
+                teamID: activeTeamID,
+                teamName: activeTeamName,
+                appIDUsed: usedQuota,
+                appIDMax: self.appIDMaxQuantity
+            )
+        }
+        self.savedAppleAccounts = AppleAccountStore.shared.allSummaries()
+        self.cleanAndDeduplicateApps()
+        self.hasHydratedAccountBootstrap = true
     }
     
     // MARK: - 计算属性
@@ -775,21 +986,54 @@ public final class AutoSignManager: ObservableObject {
         // 读取已安装应用列表 (优先新键，兼容迁移旧键)
         reloadSideloadedAppsFromStorage()
         
-        // 读取已缓存的苹果官方 App ID 配额列表
-        if let data = UserDefaults.standard.data(forKey: registeredAppIDsKey),
-           let savedIDs = try? JSONDecoder().decode([RegisteredAppID].self, from: data) {
-            self.registeredAppIDs = savedIDs
-        }
-        if UserDefaults.standard.object(forKey: "gnoix_appid_avail_qty_v1") != nil {
-            self.appIDAvailableQuantity = UserDefaults.standard.integer(forKey: "gnoix_appid_avail_qty_v1")
-        }
+        // 读取已缓存的苹果官方 App ID 配额列表（优先按账号分桶 v2 缓存，彻底杜绝跨账号串号污染）
+        let currentOwnerKey = ledgerAccountKey(for: self.config.appleID)
+        let savedOwnerKey = UserDefaults.standard.string(forKey: registeredAppIDsOwnerKey)
         let savedMaxQty = UserDefaults.standard.integer(forKey: "gnoix_appid_max_qty_v1")
-        if savedMaxQty > 0 {
-            self.appIDMaxQuantity = savedMaxQty
+        let effectiveSavedMax = savedMaxQty > 0 ? savedMaxQty : 10
+        if let bucket = loadCachedAppIDQuota(forEmail: self.config.appleID) {
+            self.registeredAppIDs = bucket.registeredAppIDs
+            self.appIDAvailableQuantity = bucket.availableQuantity
+            self.appIDMaxQuantity = bucket.maxQuantity > 0 ? bucket.maxQuantity : 10
+            self.registeredAppIDsOwnerEmail = currentOwnerKey
+        } else {
+            let decodedSavedIDs: [RegisteredAppID] = {
+                guard let data = UserDefaults.standard.data(forKey: registeredAppIDsKey),
+                      let savedIDs = try? JSONDecoder().decode([RegisteredAppID].self, from: data) else {
+                    return []
+                }
+                return savedIDs
+            }()
+            let accountCount = AppleAccountStore.shared.allSummaries().count
+            let singleSlotOwnerMatch = (savedOwnerKey != nil && savedOwnerKey == currentOwnerKey && accountCount <= 1)
+            let legacySafeRestore = (savedOwnerKey == nil && decodedSavedIDs.count <= effectiveSavedMax && accountCount <= 1)
+            if singleSlotOwnerMatch || legacySafeRestore {
+                self.registeredAppIDs = decodedSavedIDs
+                if UserDefaults.standard.object(forKey: "gnoix_appid_avail_qty_v1") != nil {
+                    self.appIDAvailableQuantity = UserDefaults.standard.integer(forKey: "gnoix_appid_avail_qty_v1")
+                }
+                if savedMaxQty > 0 {
+                    self.appIDMaxQuantity = savedMaxQty
+                }
+                self.registeredAppIDsOwnerEmail = currentOwnerKey
+                saveCachedAppIDQuota(
+                    forEmail: self.config.appleID,
+                    registeredAppIDs: self.registeredAppIDs,
+                    availableQuantity: self.appIDAvailableQuantity,
+                    maxQuantity: self.appIDMaxQuantity
+                )
+            } else {
+                self.registeredAppIDs = []
+                self.appIDAvailableQuantity = nil
+                self.appIDMaxQuantity = (AppleAccountStore.shared.record(forEmail: self.config.appleID)?.appIDMaxQuantity ?? 10) > 0
+                    ? (AppleAccountStore.shared.record(forEmail: self.config.appleID)?.appIDMaxQuantity ?? 10)
+                    : 10
+                self.registeredAppIDsOwnerEmail = currentOwnerKey
+            }
         }
         self.coolingHistoryAppIDs = loadActiveCoolingHistoryAppIDs(for: self.config.appleID)
         
-        // 清洗与强力去重已安装应用，确保宿主唯一且严格限制在 3 个物理槽位内
+        // 清洗与强力去重已安装应用，确保宿主唯一并保留全部在管应用（不硬编码截断为 3 个）
         cleanAndDeduplicateApps()
         
         // 延迟执行一次 AutoSignIPAs / AutoSignOutput 孤儿与临时安装包巡检清理
@@ -884,22 +1128,41 @@ public final class AutoSignManager: ObservableObject {
         if let hostRealExpiration {
             hostApp.expirationDate = hostRealExpiration
         }
+        // 自愈宿主归属 Team / 账号，防止多账号切换或旧版本误续签导致归属串号
+        if signingRoute(for: hostApp) == .appleID,
+           let authTeam = authoritativeTeamID(for: hostApp) {
+            if hostApp.teamID?.caseInsensitiveCompare(authTeam) != .orderedSame {
+                hostApp.teamID = authTeam
+            }
+            let currentHostEmail = hostApp.signedAppleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let emailMismatchesTeam: Bool = {
+                guard !currentHostEmail.isEmpty else { return true }
+                guard let rec = AppleAccountStore.shared.record(forEmail: currentHostEmail),
+                      let recTeam = rec.lastTeamID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !recTeam.isEmpty else { return false }
+                return recTeam.caseInsensitiveCompare(authTeam) != .orderedSame
+            }()
+            if emailMismatchesTeam,
+               let matchedEmail = AppleAccountStore.shared.record(forTeamID: authTeam)?.email {
+                hostApp.signedAppleID = matchedEmail
+            }
+        }
         cleaned.append(hostApp)
-        seenIDs.insert(hostBundleID)
+        seenIDs.insert(hostBundleID.lowercased())
         
         // 2. 遍历其余应用：只保留通过本软件安装的应用，彻底排除外部及历史设备扫描接管的幽灵条目
         for app in self.sideloadedApps {
-            if app.isHostApp || app.bundleID == hostBundleID { continue }
+            if app.isHostApp || app.bundleID.caseInsensitiveCompare(hostBundleID) == .orderedSame { continue }
             if app.isExternal { continue }
-            if app.localIPAPath == nil && app.signedCertSHA1 == nil && app.iconBase64 == nil { continue }
+            if app.localIPAPath == nil && app.signedCertSHA1 == nil && app.iconBase64 == nil && app.signedAppleID == nil && app.teamID == nil { continue }
             
             var bID = app.bundleID
             let parts = bID.components(separatedBy: ".")
             if parts.count >= 4 && parts[parts.count - 1].lowercased() == parts[parts.count - 2].lowercased() {
                 bID = parts.dropLast().joined(separator: ".")
             }
-            if seenIDs.contains(bID) { continue }
-            seenIDs.insert(bID)
+            if seenIDs.contains(bID.lowercased()) { continue }
+            seenIDs.insert(bID.lowercased())
             
             var fixedApp = app
             fixedApp.bundleID = bID
@@ -914,6 +1177,25 @@ public final class AutoSignManager: ObservableObject {
             } else if bID.lowercased().contains("cn.oily.ww") {
                 fixedApp.appName = "企业微信"
             }
+            // 自愈 Apple ID 应用的归属 Team 与账号（自动修复历史跨账号误续签写入的错误归属）
+            if signingRoute(for: fixedApp) == .appleID,
+               let authTeam = authoritativeTeamID(for: fixedApp) {
+                if fixedApp.teamID?.caseInsensitiveCompare(authTeam) != .orderedSame {
+                    fixedApp.teamID = authTeam
+                }
+                let currentEmail = fixedApp.signedAppleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let emailMismatchesTeam: Bool = {
+                    guard !currentEmail.isEmpty else { return true }
+                    guard let rec = AppleAccountStore.shared.record(forEmail: currentEmail),
+                          let recTeam = rec.lastTeamID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !recTeam.isEmpty else { return false }
+                    return recTeam.caseInsensitiveCompare(authTeam) != .orderedSame
+                }()
+                if emailMismatchesTeam,
+                   let matchedEmail = AppleAccountStore.shared.record(forTeamID: authTeam)?.email {
+                    fixedApp.signedAppleID = matchedEmail
+                }
+            }
             
             // 同步独立证书 (Ad Hoc / 企业一年证书) 真实到期时间（仅影响 P12 通道应用，不能覆盖 Apple ID 7 天签名应用）
             if hasCustomCertificate,
@@ -922,14 +1204,7 @@ public final class AutoSignManager: ObservableObject {
                 fixedApp.expirationDate = realCertExp
             }
             
-            // 免费 Apple ID 3 槽位上限只统计 Apple ID 通道的活跃非宿主应用；P12 通道不占槽位
-            let cleanedAppleIDActive = cleaned.filter {
-                signingRoute(for: $0) == .appleID && !$0.isHostApp && !$0.isInactive
-            }.count
-            let fixedRoute = signingRoute(for: fixedApp)
-            if fixedRoute == .appleID && !fixedApp.isHostApp && !fixedApp.isInactive && cleanedAppleIDActive >= 3 {
-                continue
-            }
+            // 保留全部已安装的 Apple ID 通道应用，不再硬编码截断为 3 个（兼容付费账号与 3 App Bypass）
             cleaned.append(fixedApp)
         }
         
@@ -937,7 +1212,119 @@ public final class AutoSignManager: ObservableObject {
         saveSideloadedApps()
     }
     
+    private struct CachedAccountAppIDQuota: Codable {
+        let registeredAppIDs: [RegisteredAppID]
+        let availableQuantity: Int?
+        let maxQuantity: Int
+        let updatedAt: Date
+    }
+
+    private func loadAllCachedAppIDQuotas() -> [String: CachedAccountAppIDQuota] {
+        guard let data = UserDefaults.standard.data(forKey: registeredAppIDsByAccountKey),
+              let decoded = try? JSONDecoder().decode([String: CachedAccountAppIDQuota].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private func saveAllCachedAppIDQuotas(_ dict: [String: CachedAccountAppIDQuota]) {
+        if let data = try? JSONEncoder().encode(dict) {
+            UserDefaults.standard.set(data, forKey: registeredAppIDsByAccountKey)
+        }
+    }
+
+    private func loadCachedAppIDQuota(forEmail email: String) -> CachedAccountAppIDQuota? {
+        let key = ledgerAccountKey(for: email)
+        guard key != "_default" else { return nil }
+        return loadAllCachedAppIDQuotas()[key]
+    }
+
+    internal func saveCachedAppIDQuota(
+        forEmail email: String,
+        registeredAppIDs items: [RegisteredAppID],
+        availableQuantity: Int?,
+        maxQuantity: Int
+    ) {
+        let key = ledgerAccountKey(for: email)
+        guard key != "_default" else { return }
+        var dict = loadAllCachedAppIDQuotas()
+        dict[key] = CachedAccountAppIDQuota(
+            registeredAppIDs: items,
+            availableQuantity: availableQuantity,
+            maxQuantity: maxQuantity > 0 ? maxQuantity : 10,
+            updatedAt: Date()
+        )
+        saveAllCachedAppIDQuotas(dict)
+    }
+
+    internal func removeCachedAppIDQuota(forEmail email: String) {
+        let key = ledgerAccountKey(for: email)
+        guard key != "_default" else { return }
+        var dict = loadAllCachedAppIDQuotas()
+        if dict.removeValue(forKey: key) != nil {
+            saveAllCachedAppIDQuotas(dict)
+        }
+    }
+
+    /// 立即将内存中的 App ID 列表与周配额切换至指定账号自己的本地缓存，防止闪烁 0/10 或残留上一账号数据
+    @MainActor
+    internal func hydrateAppIDQuotaFromLocalCache(forEmail email: String) {
+        let key = ledgerAccountKey(for: email)
+        if let bucket = loadCachedAppIDQuota(forEmail: email) {
+            registeredAppIDs = bucket.registeredAppIDs
+            appIDAvailableQuantity = bucket.availableQuantity
+            appIDMaxQuantity = bucket.maxQuantity > 0 ? bucket.maxQuantity : 10
+        } else {
+            registeredAppIDs = []
+            appIDAvailableQuantity = nil
+            let storedMax = AppleAccountStore.shared.record(forEmail: email)?.appIDMaxQuantity ?? 10
+            appIDMaxQuantity = storedMax > 0 ? storedMax : 10
+        }
+        registeredAppIDsOwnerEmail = key
+        coolingHistoryAppIDs = loadActiveCoolingHistoryAppIDs(for: email)
+    }
+
+    /// 仅当内存配额归属与目标邮箱严格一致且有有效数据时，才允许写入账号仓库快照，杜绝跨账号串号
+    internal func verifiedUsedQuotaForSnapshot(email: String) -> Int? {
+        let key = ledgerAccountKey(for: email)
+        guard key != "_default",
+              registeredAppIDsOwnerEmail == key,
+              (!registeredAppIDs.isEmpty || appIDAvailableQuantity != nil) else {
+            return nil
+        }
+        return effectiveUsedAppIDQuota
+    }
+
+    /// 当非临时切号态检测到 Keychain 活跃邮箱与 config.appleID 不一致（例如临时切号续签途中被系统强杀）时，自动以 config.appleID 重新对齐
+    @MainActor
+    public func reconcileActiveKeychainWithConfigIfNeeded(reason: String) {
+        guard pinnedDisplayAppleID == nil, !isProcessing else { return }
+        let target = config.appleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return }
+        let kcEmail = (SecureStore.value(for: "gnoix_apple_id") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !kcEmail.isEmpty, kcEmail.caseInsensitiveCompare(target) != .orderedSame else { return }
+        guard AppleAccountStore.shared.record(forEmail: target) != nil else {
+            NSLog("[AutoSignManager] ⚠️ 检测到 Keychain(%@) 与 config.appleID(%@) 漂移(%@)，但多账号 Vault 中缺少目标记录，跳过自动切换",
+                  kcEmail, target, reason)
+            return
+        }
+        _ = AppleAccountStore.shared.activateAccount(email: target)
+        NSLog("[AutoSignManager] 🛠️ 已修复 Keychain 账号漂移(%@): %@ -> %@", reason, kcEmail, target)
+    }
+
     public func saveRegisteredAppIDs() {
+        let activeKey = ledgerAccountKey(for: config.appleID)
+        if let owner = registeredAppIDsOwnerEmail, owner != activeKey {
+            NSLog("[AutoSignManager] 🛡️ 内存 App ID 归属 (%@) 与当前活跃账号 (%@) 不一致，跳过覆盖磁盘缓存", owner, activeKey)
+            return
+        }
+        registeredAppIDsOwnerEmail = activeKey
+        saveCachedAppIDQuota(
+            forEmail: config.appleID,
+            registeredAppIDs: registeredAppIDs,
+            availableQuantity: appIDAvailableQuantity,
+            maxQuantity: appIDMaxQuantity
+        )
         if let data = try? JSONEncoder().encode(registeredAppIDs) {
             UserDefaults.standard.set(data, forKey: registeredAppIDsKey)
         }
@@ -947,6 +1334,7 @@ public final class AutoSignManager: ObservableObject {
             UserDefaults.standard.removeObject(forKey: "gnoix_appid_avail_qty_v1")
         }
         UserDefaults.standard.set(appIDMaxQuantity, forKey: "gnoix_appid_max_qty_v1")
+        UserDefaults.standard.set(activeKey, forKey: registeredAppIDsOwnerKey)
     }
     
     // MARK: - 7 天 App ID 历史账本（即便后续被删除，也在 7 天冷却期内保留明细与释放倒计时）
@@ -994,6 +1382,7 @@ public final class AutoSignManager: ObservableObject {
         item.removedAt = nil
         
         let key = ledgerAccountKey(for: appleID)
+        let activeKey = ledgerAccountKey(for: config.appleID)
         var ledgers = loadAllAppIDLedgers()
         var accountLedger = ledgers[key] ?? []
         let existedBefore = accountLedger.contains(where: { $0.identifier == item.identifier })
@@ -1002,6 +1391,9 @@ public final class AutoSignManager: ObservableObject {
         accountLedger.removeAll { $0.isRemovedFromApple && ($0.expirationDate ?? .distantPast) <= now }
         ledgers[key] = accountLedger
         saveAllAppIDLedgers(ledgers)
+
+        // 仅当目标账号就是当前活跃账号时才刷新内存配额与磁盘缓存，防止跨账号临时签包污染展示
+        guard key == activeKey else { return }
         
         if !registeredAppIDs.contains(where: { $0.identifier == item.identifier }) {
             registeredAppIDs.append(item)
@@ -1016,8 +1408,14 @@ public final class AutoSignManager: ObservableObject {
             .sorted { ($0.expirationDate ?? Date.distantFuture) < ($1.expirationDate ?? Date.distantFuture) }
     }
     
-    /// 将最新存活 App ID 与本地 7 天历史账本对账：存活条目更新，从苹果消失但仍在 7 天冷却期内的条目转入冷却账本
-    private func reconcileAppIDHistoryLedger(with liveItems: [RegisteredAppID], appleID: String? = nil) -> [RegisteredAppID] {
+    /// 将最新存活 App ID 与本地 7 天历史账本对账：存活条目更新，从苹果消失但仍在 7 天冷却期内的条目转入冷却账本；
+    /// 若苹果明确返回 availableQuantity，则按服务端真实占用自愈裁剪多余的串号幽灵/已提前释放冷却条目。
+    private func reconcileAppIDHistoryLedger(
+        with liveItems: [RegisteredAppID],
+        appleID: String? = nil,
+        availableQuantity: Int? = nil,
+        maxQuantity: Int? = nil
+    ) -> [RegisteredAppID] {
         let now = Date()
         let key = ledgerAccountKey(for: appleID)
         var ledgers = loadAllAppIDLedgers()
@@ -1046,6 +1444,7 @@ public final class AutoSignManager: ObservableObject {
             nextLedger.append(live)
         }
         
+        var coolingCandidates: [RegisteredAppID] = []
         for var old in existingLedger where !liveIdentifiers.contains(old.identifier) {
             // 仅保留仍在 7 天滚动占用窗口内的记录（paid 永久账号无 expirationDate 时不进入冷却账本）
             let effectiveExp = old.expirationDate ?? old.registeredAt?.addingTimeInterval(7 * 86400)
@@ -1056,50 +1455,195 @@ public final class AutoSignManager: ObservableObject {
             old.registeredAt = old.registeredAt ?? exp.addingTimeInterval(-7 * 86400)
             old.isRemovedFromApple = true
             old.removedAt = old.removedAt ?? now
-            nextLedger.append(old)
+            coolingCandidates.append(old)
         }
+
+        if let avail = availableQuantity {
+            let effMax = (maxQuantity ?? 0) > 0 ? maxQuantity! : 10
+            let serverUsed = max(0, min(effMax, effMax - max(0, avail)))
+            let maxAllowedCooling = max(0, serverUsed - liveItems.count)
+            if coolingCandidates.count > maxAllowedCooling {
+                // 超出服务端真实占用时，仅保留到期时间最晚（最新创建）的记录，清理串号污染或已提前释放的旧账本
+                coolingCandidates = Array(
+                    coolingCandidates
+                        .sorted { ($0.expirationDate ?? .distantPast) > ($1.expirationDate ?? .distantPast) }
+                        .prefix(maxAllowedCooling)
+                )
+            }
+        }
+
+        let sortedCooling = coolingCandidates
+            .sorted { ($0.expirationDate ?? Date.distantFuture) < ($1.expirationDate ?? Date.distantFuture) }
+        nextLedger.append(contentsOf: sortedCooling)
         
         ledgers[key] = nextLedger
         saveAllAppIDLedgers(ledgers)
         
-        return nextLedger
-            .filter { $0.isRemovedFromApple && ($0.expirationDate ?? .distantPast) > now }
-            .sorted { ($0.expirationDate ?? Date.distantFuture) < ($1.expirationDate ?? Date.distantFuture) }
+        return sortedCooling
     }
     
-    private func applyFetchedAppIDsResult(_ quotaResult: AppleAuthService.RegisteredAppIDsQuotaResult, channelLabel: String) async -> String {
+    private func applyFetchedAppIDsResult(
+        _ quotaResult: AppleAuthService.RegisteredAppIDsQuotaResult,
+        channelLabel: String,
+        forAppleID requestedAppleID: String
+    ) async -> String {
+        let trimmedRequested = requestedAppleID.trimmingCharacters(in: .whitespacesAndNewlines)
         let enriched = await enrichRegisteredAppIDs(quotaResult.appIDs)
-        let cooling = reconcileAppIDHistoryLedger(with: enriched)
-        await MainActor.run {
-            self.registeredAppIDs = enriched
-            self.coolingHistoryAppIDs = cooling
-            if let avail = quotaResult.availableQuantity {
-                self.appIDAvailableQuantity = avail
-            }
+        let cooling = reconcileAppIDHistoryLedger(
+            with: enriched,
+            appleID: trimmedRequested.isEmpty ? nil : trimmedRequested,
+            availableQuantity: quotaResult.availableQuantity,
+            maxQuantity: quotaResult.maxQuantity
+        )
+
+        let resolvedMax: Int = {
             if let maxQ = quotaResult.maxQuantity, maxQ > 0 {
-                self.appIDMaxQuantity = maxQ
+                return maxQ
             }
-            self.saveRegisteredAppIDs()
+            if quotaResult.availableQuantity == nil && enriched.count > 10 {
+                return max(100, enriched.count)
+            }
+            let existingMax = trimmedRequested.isEmpty ? appIDMaxQuantity : (AppleAccountStore.shared.record(forEmail: trimmedRequested)?.appIDMaxQuantity ?? appIDMaxQuantity)
+            return existingMax > 0 ? existingMax : 10
+        }()
+
+        let resolvedRemaining: Int = {
+            if let avail = quotaResult.availableQuantity {
+                return min(resolvedMax, max(0, avail))
+            }
+            return max(0, resolvedMax - (enriched.count + cooling.count))
+        }()
+
+        let resolvedUsed: Int = {
+            if quotaResult.availableQuantity != nil {
+                return min(resolvedMax, max(0, resolvedMax - resolvedRemaining))
+            }
+            return min(resolvedMax, max(0, enriched.count + cooling.count))
+        }()
+
+        await MainActor.run {
+            let currentActive = self.config.appleID.trimmingCharacters(in: .whitespacesAndNewlines)
+            let authoritativeEmail = quotaResult.appleID.trimmingCharacters(in: .whitespacesAndNewlines)
+            let snapshotTarget = !authoritativeEmail.isEmpty
+                ? authoritativeEmail
+                : (trimmedRequested.isEmpty ? currentActive : trimmedRequested)
+            let matchesActive = snapshotTarget.isEmpty || currentActive.caseInsensitiveCompare(snapshotTarget) == .orderedSame
+
+            if !snapshotTarget.isEmpty {
+                let teamID: String? = {
+                    if let t = quotaResult.teamID?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+                        return t
+                    }
+                    return matchesActive
+                        ? (self.rememberedTeamIDForCurrentAccount ?? self.certInfo.teamID)
+                        : AppleAccountStore.shared.record(forEmail: snapshotTarget)?.lastTeamID
+                }()
+                let teamName: String? = (matchesActive && self.certInfo.teamID == teamID) ? self.certInfo.teamName : nil
+                AppleAccountStore.shared.updateQuotaSnapshot(
+                    forEmail: snapshotTarget,
+                    used: resolvedUsed,
+                    max: resolvedMax,
+                    teamID: teamID,
+                    teamName: teamName
+                )
+                self.saveCachedAppIDQuota(
+                    forEmail: snapshotTarget,
+                    registeredAppIDs: enriched,
+                    availableQuantity: quotaResult.availableQuantity,
+                    maxQuantity: resolvedMax
+                )
+                self.savedAppleAccounts = AppleAccountStore.shared.allSummaries()
+            }
+
+            if let pinnedSnap = self.pinnedDisplaySnapshot,
+               !snapshotTarget.isEmpty,
+               pinnedSnap.originalAppleID.caseInsensitiveCompare(snapshotTarget) == .orderedSame {
+                self.pinnedDisplaySnapshot = ScopedAppleAccountSnapshot(
+                    originalAppleID: pinnedSnap.originalAppleID,
+                    originalPassword: pinnedSnap.originalPassword,
+                    originalIsLoggedIn: pinnedSnap.originalIsLoggedIn,
+                    originalRegisteredAppIDs: enriched,
+                    originalCoolingHistory: cooling,
+                    originalAvailableQty: quotaResult.availableQuantity,
+                    originalMaxQty: resolvedMax,
+                    didPinDisplay: pinnedSnap.didPinDisplay
+                )
+            }
+
+            if matchesActive {
+                self.registeredAppIDs = enriched
+                self.coolingHistoryAppIDs = cooling
+                self.appIDAvailableQuantity = quotaResult.availableQuantity
+                self.appIDMaxQuantity = resolvedMax
+                self.registeredAppIDsOwnerEmail = self.ledgerAccountKey(for: snapshotTarget.isEmpty ? currentActive : snapshotTarget)
+                self.saveRegisteredAppIDs()
+            } else {
+                NSLog("[AutoSignManager] 🛡️ 配额结果归属 (%@) 与当前活跃账号 (%@) 不一致，仅写入原账号快照并跳过覆盖内存列表",
+                      snapshotTarget, currentActive)
+            }
         }
-        let availDesc = quotaResult.availableQuantity.map(String.init) ?? "推算(\(effectiveRemainingAppIDQuota))"
-        let msg = "[\(channelLabel)] 同步 \(enriched.count) 个现存 App ID，冷却账本 \(cooling.count) 个（可新建: \(availDesc)/\(effectiveMaxAppIDQuota)）"
+        let availDesc = quotaResult.availableQuantity.map(String.init) ?? "推算(\(resolvedRemaining))"
+        let msg = "[\(channelLabel)] 同步 \(enriched.count) 个现存 App ID，冷却账本 \(cooling.count) 个（已用 \(resolvedUsed)/\(resolvedMax)，可新建: \(availDesc)）"
         NSLog("[AutoSignManager] %@", msg)
         return msg
     }
     
     /// 从苹果官方开发者平台拉取实时已注册 App ID 列表与剩余周期 (双通道支持：AppleAuthService + SideSignerService)
     public func fetchAccountAppIDs(force: Bool = false) async -> (success: Bool, message: String) {
-        guard !isFetchingAppIDs else { return (false, "正在查询苹果官方配额中...") }
+        if pinnedDisplayAppleID != nil {
+            await MainActor.run {
+                self.hasPendingRefetchRequest = true
+                self.pendingRefetchAppIDsForce = self.pendingRefetchAppIDsForce || force
+            }
+            return (false, "正在执行临时切号操作，完成后自动刷新配额")
+        }
+        await MainActor.run {
+            self.reconcileActiveKeychainWithConfigIfNeeded(reason: "fetchAccountAppIDs")
+        }
+        if isFetchingAppIDs {
+            await MainActor.run {
+                self.hasPendingRefetchRequest = true
+                self.pendingRefetchAppIDsForce = self.pendingRefetchAppIDsForce || force
+            }
+            return (false, "正在查询苹果官方配额中...")
+        }
+        let requestedAppleID = config.appleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let acctKey = requestedAppleID.lowercased()
+        if !force, !acctKey.isEmpty,
+           let lastFail = lastAppIDsFetchFailureByAccount[acctKey],
+           Date().timeIntervalSince(lastFail) < 30 {
+            return (false, "账号凭据校验冷却中，请稍后或重新登录")
+        }
         
         await MainActor.run { self.isFetchingAppIDs = true }
-        defer { Task { @MainActor in self.isFetchingAppIDs = false } }
+        defer {
+            Task { @MainActor in
+                self.isFetchingAppIDs = false
+                guard self.pinnedDisplayAppleID == nil && !self.isProcessing else { return }
+                let activeAfter = self.config.appleID.trimmingCharacters(in: .whitespacesAndNewlines)
+                let switchedMidFlight = !activeAfter.isEmpty && !requestedAppleID.isEmpty && activeAfter.caseInsensitiveCompare(requestedAppleID) != .orderedSame
+                let shouldRefetch = self.hasPendingRefetchRequest || switchedMidFlight
+                let refetchForce = self.pendingRefetchAppIDsForce
+                self.hasPendingRefetchRequest = false
+                self.pendingRefetchAppIDsForce = false
+                if shouldRefetch && !activeAfter.isEmpty {
+                    _ = await self.fetchAccountAppIDs(force: refetchForce)
+                }
+            }
+        }
         
         // 智能通道选择：若拥有有效开发者 Token，优先走秒级的 AppleAuthService
         let hasStoredToken = AppleAuthService.shared.getStoredSessionToken() != nil
         if hasStoredToken {
             do {
-                let quotaResult = try await AppleAuthService.shared.fetchRegisteredAppIDsWithQuota(anisetteServerURL: config.anisetteServerURL)
-                let msg = await applyFetchedAppIDsResult(quotaResult, channelLabel: "官方通道")
+                let quotaResult = try await AppleAuthService.shared.fetchRegisteredAppIDsWithQuota(
+                    anisetteServerURL: config.anisetteServerURL,
+                    expectedAppleID: requestedAppleID.isEmpty ? nil : requestedAppleID
+                )
+                let msg = await applyFetchedAppIDsResult(quotaResult, channelLabel: "官方通道", forAppleID: requestedAppleID)
+                if !acctKey.isEmpty {
+                    lastAppIDsFetchFailureByAccount.removeValue(forKey: acctKey)
+                }
                 return (true, msg)
             } catch {
                 NSLog("[AutoSignManager] AppleAuthService 通道拉取 App ID 异常: %@，尝试备用通道...", error.localizedDescription)
@@ -1111,18 +1655,25 @@ public final class AutoSignManager: ObservableObject {
             if hasStoredToken {
                 NSLog("[AutoSignManager] 主通道开发者凭据校验异常，暂不自动重复登录，避免触发苹果 503 限流")
             } else {
-                let targetAppleID = config.appleID.isEmpty ? (SigningBackendRegistry.shared.current.getSavedAppleID() ?? "") : config.appleID
+                let targetAppleID = requestedAppleID.isEmpty ? (SigningBackendRegistry.shared.current.getSavedAppleID() ?? "") : requestedAppleID
                 if !targetAppleID.isEmpty && SigningBackendRegistry.shared.current.hasSavedSession(appleID: targetAppleID) {
                     do {
                         NSLog("[AutoSignManager] 正在通过备用通道 (SideSigner Rust + 元数据补齐) 查询实时 App ID...")
                         let quotaResult = try await SigningBackendRegistry.shared.current.fetchRegisteredAppIDsWithQuota(appleID: targetAppleID, anisetteURL: config.anisetteServerURL)
-                        let msg = await applyFetchedAppIDsResult(quotaResult, channelLabel: "SideSigner 通道")
+                        let msg = await applyFetchedAppIDsResult(quotaResult, channelLabel: "SideSigner 通道", forAppleID: targetAppleID)
+                        let targetKey = targetAppleID.lowercased()
+                        if !targetKey.isEmpty {
+                            lastAppIDsFetchFailureByAccount.removeValue(forKey: targetKey)
+                        }
                         return (true, msg)
                     } catch {
                         NSLog("[AutoSignManager] SideSigner 通道拉取 App ID 异常: %@", error.localizedDescription)
                     }
                 }
             }
+        }
+        if !acctKey.isEmpty {
+            lastAppIDsFetchFailureByAccount[acctKey] = Date()
         }
         
         return (false, "拉取官方配额失败，请确认 Apple ID 登录状态与网络连接")
@@ -1224,7 +1775,14 @@ public final class AutoSignManager: ObservableObject {
         }
         let count = self.sideloadedApps.count
         let appleIDCount = self.activeAppleIDRoutedAppCount
-        let countMsg = (self.hasCustomCertificate && appleIDCount == 0) ? "\(count) 个" : "\(count) 个（Apple ID 7天通道 \(appleIDCount)/3）"
+        let countMsg: String
+        if self.hasCustomCertificate && appleIDCount == 0 {
+            countMsg = "\(count) 个"
+        } else if !self.isThreeAppLimitBypassed && appleIDCount <= 3 {
+            countMsg = "\(count) 个（Apple ID 7天通道 \(appleIDCount)/3）"
+        } else {
+            countMsg = "\(count) 个（Apple ID 7天通道 \(appleIDCount) 个）"
+        }
         return (true, "已刷新本地自签应用列表 (\(countMsg))")
     }
     
@@ -1238,7 +1796,12 @@ public final class AutoSignManager: ObservableObject {
         if !config.anisetteServerURL.isEmpty {
             UserDefaults.standard.set(config.anisetteServerURL, forKey: "last_successful_auth_server")
         }
-        if let data = try? JSONEncoder().encode(config) {
+        var configToPersist = config
+        if let pinned = pinnedDisplayAppleID?.trimmingCharacters(in: .whitespacesAndNewlines), !pinned.isEmpty {
+            // 临时切号执行期间，落盘 config 必须锁定为页面原选中账号，绝不覆盖持久化配置
+            configToPersist.appleID = pinned
+        }
+        if let data = try? JSONEncoder().encode(configToPersist) {
             UserDefaults.standard.set(data, forKey: configKey)
         }
     }
